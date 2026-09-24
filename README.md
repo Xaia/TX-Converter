@@ -1,3 +1,5 @@
+
+
 # TX Converter
  Converts textures to arnold tx renderman tex and karma rat.
  
@@ -14,7 +16,7 @@ Features:
  - Automatic color space detection
  - Acescg 1.3 and Acescg 1.0.3 support
  - Texture Color space preview
- - Custom settings
+ - Custom settings (`txconverter_settings.json`)
  - Custom patterns
  - Added an Icon
  - Added Houdini .RAT support
@@ -55,8 +57,3 @@ Env Vars
 
 
 <img width="869" height="1407" alt="image" src="https://github.com/user-attachments/assets/996492d7-6d64-4301-82e1-66f2d5655e1a" />
-
-
-
-
-
