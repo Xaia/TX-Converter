@@ -16,26 +16,26 @@ jobs:
   build-linux-rocky9:
     name: Linux (Rocky 9 / RHEL / Fedora)
     runs-on: ubuntu-latest
-    container:
-      image: rockylinux:9
     steps:
-      - name: Install build dependencies
-        run: |
-          dnf install -y --allowerasing gcc gcc-c++ rpm-build tar gzip git curl binutils
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
       - uses: actions/checkout@v4
 
-      - name: Run tests
-        run: cargo test --locked
-
-      - name: Build release binary & Rocky 9 packages (.tar.gz + .rpm)
+      - name: Build & test inside Rocky Linux 9 container (.tar.gz + .rpm)
         run: |
-          cargo build --release --locked
-          DISTRO_TAG=rocky9 bash scripts/build-tarball.sh
-          bash scripts/build-rpm.sh
-          ls -lh dist/
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            rockylinux:9 \
+            bash -euc '
+              dnf install -y --allowerasing gcc gcc-c++ rpm-build tar gzip curl binutils
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+              cargo test --locked
+              cargo build --release --locked
+              DISTRO_TAG=rocky9 bash scripts/build-tarball.sh
+              bash scripts/build-rpm.sh
+              chmod -R a+rX dist
+              ls -lh dist/
+            '
 
       - uses: actions/upload-artifact@v4
         with:
