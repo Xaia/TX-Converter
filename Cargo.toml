@@ -9,7 +9,7 @@ license = "MIT"
 clap = { version = "4.5", features = ["derive"] }
 eframe = { version = "0.31", default-features = true }
 image = { version = "0.25", default-features = false, features = ["ico"] }
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 walkdir = "2.5"

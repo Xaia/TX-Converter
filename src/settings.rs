@@ -1,3 +1,4 @@
+use crate::converter::TargetFormat;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
@@ -247,6 +248,9 @@ fn default_batch_size() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserSettings {
+    /// Default target renderer selected on app startup (and CLI default when `--target` is omitted).
+    #[serde(default)]
+    pub default_renderer: TargetFormat,
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
     /// Global compression toggle (DWAA for Arnold, configured codec for RenderMan).
@@ -290,6 +294,7 @@ impl Default for UserSettings {
             overrides.insert(key.to_string(), String::new());
         }
         Self {
+            default_renderer: TargetFormat::RenderManTex,
             batch_size: default_batch_size(),
             use_compression: true,
             tif_srgb: true,

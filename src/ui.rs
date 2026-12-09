@@ -3,15 +3,20 @@ use crate::classifier::{
 };
 use crate::cli::format_env_status;
 use crate::converter::{
-    CancelToken, ConversionOptions, TargetFormat, WorkerEvent, detect_renderman_for_settings,
-    resolve_renderman_tool, run_batch_conversion,
+    CancelToken, ConnectionCheck, ConversionOptions, TargetFormat, WorkerEvent,
+    check_tool_connections, detect_renderman_for_settings, resolve_renderman_tool,
+    run_batch_conversion,
 };
 use crate::ocio::resolve_ocio_info;
 use crate::queue::{ItemState, QueueItem, record_success, refresh_queue};
 use crate::scene_parser::parse_scene;
 use crate::selftest::run_selftest;
 use crate::settings::{RenderManBackend, UserSettings};
-use eframe::egui::{self, Color32, CornerRadius, Frame, RichText, Stroke, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Pos2, Rect, ResizeDirection, RichText, Sense, Stroke, StrokeKind, TextStyle,
+    Vec2, ViewportCommand,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,16 +24,27 @@ use std::sync::mpsc::{self, Receiver};
 
 const ICON_ICO_BYTES: &[u8] = include_bytes!("../icon.ico");
 
-const COLOR_BG: Color32 = Color32::from_rgb(0x23, 0x24, 0x28);
-const COLOR_SURFACE: Color32 = Color32::from_rgb(0x1B, 0x1C, 0x20);
-const COLOR_PANEL: Color32 = Color32::from_rgb(0x2B, 0x2D, 0x33);
-const COLOR_INPUT: Color32 = Color32::from_rgb(0x34, 0x37, 0x3F);
-const COLOR_PRIMARY: Color32 = Color32::from_rgb(0x21, 0x96, 0xF3);
-const COLOR_SUCCESS: Color32 = Color32::from_rgb(0x4C, 0xAF, 0x50);
-const COLOR_WARN: Color32 = Color32::from_rgb(0xFF, 0xB7, 0x4D);
-const COLOR_DANGER: Color32 = Color32::from_rgb(0xEF, 0x53, 0x50);
-const COLOR_TEXT: Color32 = Color32::from_rgb(0xF5, 0xF6, 0xF8);
-const COLOR_MUTED: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xAC);
+// Desaturated, modern architectural dark-graphite palette
+const COLOR_BG: Color32 = Color32::from_rgb(0x14, 0x16, 0x19);
+const COLOR_SURFACE: Color32 = Color32::from_rgb(0x19, 0x1C, 0x21);
+const COLOR_CARD: Color32 = Color32::from_rgb(0x1E, 0x22, 0x28);
+const COLOR_INPUT: Color32 = Color32::from_rgb(0x12, 0x14, 0x18);
+const COLOR_ELEVATED: Color32 = Color32::from_rgb(0x25, 0x2A, 0x32);
+const COLOR_ELEVATED_HOVER: Color32 = Color32::from_rgb(0x2F, 0x35, 0x40);
+const COLOR_BORDER: Color32 = Color32::from_rgb(0x2E, 0x34, 0x3E);
+const COLOR_BORDER_STRONG: Color32 = Color32::from_rgb(0x3E, 0x46, 0x54);
+const COLOR_HAIRLINE: Color32 = Color32::from_rgb(0x22, 0x26, 0x2E);
+const COLOR_PRIMARY: Color32 = Color32::from_rgb(0x4C, 0x74, 0xAD);
+const COLOR_PRIMARY_HOVER: Color32 = Color32::from_rgb(0x5C, 0x85, 0xBF);
+const COLOR_SUCCESS: Color32 = Color32::from_rgb(0x5D, 0xA6, 0x79);
+const COLOR_SUCCESS_SOFT: Color32 = Color32::from_rgb(0x1B, 0x29, 0x22);
+const COLOR_WARN: Color32 = Color32::from_rgb(0xC6, 0x99, 0x52);
+const COLOR_DANGER: Color32 = Color32::from_rgb(0xC2, 0x61, 0x66);
+const COLOR_DANGER_SOFT: Color32 = Color32::from_rgb(0x2A, 0x1D, 0x20);
+const COLOR_TEXT: Color32 = Color32::from_rgb(0xE4, 0xE7, 0xEC);
+const COLOR_LABEL: Color32 = Color32::from_rgb(0xB3, 0xB9, 0xC4);
+const COLOR_MUTED: Color32 = Color32::from_rgb(0x83, 0x8B, 0x98);
+const COLOR_DIM: Color32 = Color32::from_rgb(0x5F, 0x67, 0x74);
 
 const SCENE_EXTS: &[&str] = &[
     "ma", "mb", "rib", "usda", "usd", "usdc", "mtlx", "hip", "hipnc", "hiplc", "katana",
@@ -43,6 +59,7 @@ enum SettingsTab {
 }
 
 struct SettingsDraft {
+    default_renderer: TargetFormat,
     batch_size: usize,
     use_compression: bool,
     tif_srgb: bool,
@@ -94,6 +111,7 @@ impl SettingsDraft {
                 .unwrap_or_default()
         };
         Self {
+            default_renderer: s.default_renderer,
             batch_size: s.batch_size,
             use_compression: s.use_compression,
             tif_srgb: s.tif_srgb,
@@ -145,6 +163,7 @@ impl SettingsDraft {
                 .collect()
         };
 
+        s.default_renderer = self.default_renderer;
         s.batch_size = self.batch_size.clamp(1, 64);
         s.use_compression = self.use_compression;
         s.tif_srgb = self.tif_srgb;
@@ -241,6 +260,7 @@ pub struct TxConverterApp {
     env_latlong: bool,
 
     queue: Vec<QueueItem>,
+    connections: Vec<ConnectionCheck>,
 
     show_log: bool,
     has_log_errors: bool,
@@ -258,24 +278,31 @@ pub struct TxConverterApp {
     show_settings: bool,
     settings_tab: SettingsTab,
     settings_draft: Option<SettingsDraft>,
+
+    logo_texture: Option<egui::TextureHandle>,
 }
 
 impl TxConverterApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_dark_theme(&cc.egui_ctx);
+        configure_fonts(&cc.egui_ctx);
+        configure_modern_theme(&cc.egui_ctx);
+        let logo_texture = load_logo_texture(&cc.egui_ctx);
         let settings = UserSettings::load();
+        let default_target = settings.default_renderer;
+        let connections = check_tool_connections(&settings);
         let mut app = Self {
             settings,
             folder_path: String::new(),
             include_subfolders: true,
-            target: TargetFormat::RenderManTex,
+            target: default_target,
             add_suffix: false,
             rename_to_acescg: false,
             use_renderman_bumprough: false,
             hdri_mode: false,
             env_latlong: false,
             queue: Vec::new(),
-            show_log: false,
+            connections,
+            show_log: true,
             has_log_errors: false,
             log_text: String::new(),
             status_banner: None,
@@ -288,11 +315,16 @@ impl TxConverterApp {
             show_settings: false,
             settings_tab: SettingsTab::General,
             settings_draft: None,
+            logo_texture,
         };
         app.log("TX Converter v2.0.0 ready.");
         let env_str = format_env_status(&app.settings);
         app.log(env_str);
         app
+    }
+
+    fn refresh_connections(&mut self) {
+        self.connections = check_tool_connections(&self.settings);
     }
 
     fn current_options(&self) -> ConversionOptions {
@@ -336,7 +368,7 @@ impl TxConverterApp {
         self.queue.sort_by(|a, b| a.path.cmp(&b.path));
         self.refresh_items();
         self.status_banner = Some((
-            format!("Loaded {added} texture(s) ({} total in queue).", self.queue.len()),
+            format!("Loaded {added} texture(s) · {} total", self.queue.len()),
             COLOR_PRIMARY,
         ));
         self.log(format!("Queued {added} texture(s) ({} total).", self.queue.len()));
@@ -371,19 +403,6 @@ impl TxConverterApp {
         }
     }
 
-    fn pick_and_parse_scene(&mut self) {
-        if let Some(scene_path) = rfd::FileDialog::new()
-            .set_title("Parse Scene for Textures")
-            .add_filter(
-                "VFX Scenes",
-                &["ma", "usda", "usd", "rib", "mtlx", "hip", "hipnc", "hiplc", "katana", "json"],
-            )
-            .pick_file()
-        {
-            self.load_scene_file(&scene_path);
-        }
-    }
-
     fn load_scene_file(&mut self, scene_path: &Path) {
         let res = parse_scene(scene_path);
         if let Some(err) = res.error {
@@ -393,7 +412,7 @@ impl TxConverterApp {
             return;
         }
         self.log(format!(
-            "Parsed scene {}: {} texture(s) found, {} missing.",
+            "Parsed scene {}: {} found, {} missing.",
             scene_path.display(),
             res.found.len(),
             res.missing.len()
@@ -412,7 +431,7 @@ impl TxConverterApp {
         if !res.missing.is_empty() {
             self.status_banner = Some((
                 format!(
-                    "Scene loaded ({} total; {} missing refs — see Log).",
+                    "Scene loaded ({} total · {} missing refs)",
                     self.queue.len(),
                     res.missing.len()
                 ),
@@ -472,7 +491,10 @@ impl TxConverterApp {
         }
 
         if self.queue.is_empty() {
-            self.status_banner = Some(("Queue is empty. Drop files or select a folder/scene.".into(), COLOR_WARN));
+            self.status_banner = Some((
+                "Queue is empty. Drop files or select a folder/scene.".into(),
+                COLOR_WARN,
+            ));
             return;
         }
 
@@ -480,7 +502,10 @@ impl TxConverterApp {
             let paths: Vec<PathBuf> = self.queue.iter().map(|i| i.path.clone()).collect();
             let report = add_missing_suffixes(&paths, self.settings.tif_srgb, &self.settings);
             if !report.renamed.is_empty() {
-                self.log(format!("Added missing suffix to {} file(s).", report.renamed.len()));
+                self.log(format!(
+                    "Added missing suffix to {} file(s).",
+                    report.renamed.len()
+                ));
                 for (old, new) in &report.renamed {
                     self.log(format!("  {} -> {}", old.display(), new.display()));
                 }
@@ -523,7 +548,7 @@ impl TxConverterApp {
         ));
 
         self.log(format!(
-            "Starting conversion of {total} texture(s) -> {} ({} worker threads)...",
+            "Starting conversion of {total} texture(s) -> {} ({} workers)...",
             options.target.label(),
             self.settings.batch_size
         ));
@@ -592,7 +617,7 @@ impl TxConverterApp {
                     finished = true;
                     if cancelled {
                         self.status_banner = Some((
-                            format!("Cancelled ({succeeded} done, {failed} failed)."),
+                            format!("Cancelled · {succeeded} done, {failed} failed"),
                             COLOR_WARN,
                         ));
                         self.log(format!("Cancelled ({succeeded} succeeded, {failed} failed)."));
@@ -600,13 +625,15 @@ impl TxConverterApp {
                         self.has_log_errors = true;
                         self.show_log = true;
                         self.status_banner = Some((
-                            format!("Completed with {failed} error(s) ({succeeded} succeeded)."),
+                            format!("Completed with {failed} error(s) · {succeeded} succeeded"),
                             COLOR_DANGER,
                         ));
-                        self.log(format!("Finished with errors: {succeeded} succeeded, {failed} failed."));
+                        self.log(format!(
+                            "Finished with errors: {succeeded} succeeded, {failed} failed."
+                        ));
                     } else {
                         self.status_banner = Some((
-                            format!("Completed: {succeeded} texture(s) converted."),
+                            format!("Completed · {succeeded} texture(s) converted"),
                             COLOR_SUCCESS,
                         ));
                         self.log(format!("Completed: {succeeded} texture(s) converted."));
@@ -623,362 +650,593 @@ impl TxConverterApp {
         }
     }
 
+    fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_draft = Some(SettingsDraft::from_settings(&self.settings));
+        self.settings_tab = tab;
+        self.show_settings = true;
+    }
+
     fn render_settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
         }
 
-        let mut open = self.show_settings;
+        let screen = ctx.screen_rect();
+
+        // Dimmed backdrop strictly BEHIND the Settings modal (Order::Middle)
+        // and consuming pointer events so background controls cannot be clicked through it.
+        egui::Area::new(egui::Id::new("settings_backdrop_area"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0x08, 0x0A, 0x0E, 175),
+                );
+            });
+
+        let modal_w = (screen.width() - 36.0).clamp(480.0, 580.0);
+        let modal_h = (screen.height() - 56.0).clamp(460.0, 580.0);
+
         let mut save_clicked = false;
         let mut cancel_clicked = false;
         let mut run_selftest_clicked = false;
 
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(540.0)
-            .default_height(560.0)
+        // Settings dialog strictly IN FRONT of backdrop (Order::Foreground) so it is never dimmed
+        // and renders immediately on the first click without an extra window sizing frame.
+        egui::Area::new(egui::Id::new("settings_modal_area"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(true)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::General, "General");
-                    ui.selectable_value(
-                        &mut self.settings_tab,
-                        SettingsTab::RenderMan,
-                        "RenderMan / OIIO",
-                    );
-                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Patterns, "Patterns");
-                    ui.selectable_value(
-                        &mut self.settings_tab,
-                        SettingsTab::Environment,
-                        "Environment",
-                    );
-                });
-                ui.separator();
+                Frame::new()
+                    .fill(COLOR_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, COLOR_BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        let inner_w = modal_w - 40.0;
+                        let inner_h = modal_h - 40.0;
+                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                        ui.set_max_size(Vec2::new(inner_w, inner_h));
 
-                let Some(draft) = &mut self.settings_draft else {
-                    return;
-                };
-
-                egui::ScrollArea::vertical()
-                    .max_height(440.0)
-                    .show(ui, |ui| match self.settings_tab {
-                        SettingsTab::General => {
-                            egui::Grid::new("general_settings_grid")
-                                .num_columns(2)
-                                .spacing([12.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label("Parallel workers:");
-                                    ui.add(
-                                        egui::DragValue::new(&mut draft.batch_size).range(1..=64),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Compression:");
-                                    ui.checkbox(
-                                        &mut draft.use_compression,
-                                        "Enable compression (DWAA for Arnold, configured codec for RenderMan)",
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("TIF / TIFF color:");
-                                    ui.checkbox(
-                                        &mut draft.tif_srgb,
-                                        "Treat TIF/TIFF color maps as sRGB (uncheck for linear)",
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Output verification:");
-                                    ui.checkbox(
-                                        &mut draft.verify_outputs,
-                                        "Verify written textures via oiiotool --info -v",
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Output directory:");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut draft.output_dir)
-                                                .hint_text("Blank = next to source image")
-                                                .desired_width(250.0),
-                                        );
-                                        if ui.button("Browse").clicked()
-                                            && let Some(dir) = rfd::FileDialog::new()
-                                                .set_title("Select Output Directory")
-                                                .pick_folder()
-                                        {
-                                            draft.output_dir = dir.to_string_lossy().to_string();
-                                        }
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("OCIO config override:");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut draft.ocio_config_override,
-                                            )
-                                            .hint_text("Blank = Auto ($OCIO -> RenderMan ACES)")
-                                            .desired_width(250.0),
-                                        );
-                                        if ui.button("Browse").clicked()
-                                            && let Some(file) = rfd::FileDialog::new()
-                                                .set_title("Select config.ocio")
-                                                .add_filter("OCIO Config", &["ocio"])
-                                                .pick_file()
-                                        {
-                                            draft.ocio_config_override =
-                                                file.to_string_lossy().to_string();
-                                        }
-                                    });
-                                    ui.end_row();
-                                });
-                        }
-
-                        SettingsTab::RenderMan => {
-                            egui::Grid::new("rm_settings_grid")
-                                .num_columns(2)
-                                .spacing([12.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label("Backend:");
-                                    egui::ComboBox::from_id_salt("settings_rm_backend")
-                                        .width(300.0)
-                                        .selected_text(draft.rm_backend.label())
-                                        .show_ui(ui, |ui| {
-                                            for b in RenderManBackend::ALL {
-                                                ui.selectable_value(
-                                                    &mut draft.rm_backend,
-                                                    b,
-                                                    b.label(),
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-
-                                    ui.label("EXR compression:");
-                                    egui::ComboBox::from_id_salt("settings_rm_comp")
-                                        .selected_text(&draft.rm_compression)
-                                        .show_ui(ui, |ui| {
-                                            for c in [
-                                                "zip", "zips", "piz", "pxr24", "rle", "dwaa",
-                                                "dwab", "none",
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut draft.rm_compression,
-                                                    c.to_string(),
-                                                    c,
-                                                );
-                                            }
-                                        });
-                                    ui.end_row();
-
-                                    ui.label("DWA level:");
-                                    ui.add(
-                                        egui::DragValue::new(&mut draft.rm_dwa_level)
-                                            .range(0.0..=500.0)
-                                            .speed(1.0),
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Wrap S / T:");
-                                    ui.horizontal(|ui| {
-                                        egui::ComboBox::from_id_salt("wrap_s_combo")
-                                            .selected_text(&draft.rm_wrap_s)
-                                            .show_ui(ui, |ui| {
-                                                for w in ["periodic", "clamp", "black", "mirror"] {
-                                                    ui.selectable_value(
-                                                        &mut draft.rm_wrap_s,
-                                                        w.to_string(),
-                                                        w,
-                                                    );
-                                                }
-                                            });
-                                        egui::ComboBox::from_id_salt("wrap_t_combo")
-                                            .selected_text(&draft.rm_wrap_t)
-                                            .show_ui(ui, |ui| {
-                                                for w in ["periodic", "clamp", "black", "mirror"] {
-                                                    ui.selectable_value(
-                                                        &mut draft.rm_wrap_t,
-                                                        w.to_string(),
-                                                        w,
-                                                    );
-                                                }
-                                            });
-                                    });
-                                    ui.end_row();
-
-                                    ui.label("Resize pow2:");
-                                    ui.checkbox(&mut draft.rm_resize, "Resize to power-of-2");
-                                    ui.end_row();
-
-                                    ui.label("Channel optimize:");
-                                    ui.checkbox(
-                                        &mut draft.rm_optimize_channels,
-                                        "opaque / constant-color / monochrome detect",
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Output naming:");
-                                    ui.checkbox(
-                                        &mut draft.rm_keep_source_ext,
-                                        "Keep source extension (e.g. foo.png.tex)",
-                                    );
-                                    ui.end_row();
-
-                                    ui.label("Filter override:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut draft.rm_filter)
-                                            .hint_text("Blank = catmull-rom / gaussian / box"),
-                                    );
-                                    ui.end_row();
-                                });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.label(RichText::new("Bump Roughness (.b2r)").strong());
-                            egui::Grid::new("rm_bump_grid")
-                                .num_columns(2)
-                                .spacing([12.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label("Scale factor:");
-                                    ui.add(
-                                        egui::DragValue::new(&mut draft.rm_bump_scale)
-                                            .range(0.01..=50.0)
-                                            .speed(0.1),
-                                    );
-                                    ui.end_row();
-                                    ui.label("Polarity:");
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(&mut draft.rm_bump_invert, "Invert");
-                                        ui.checkbox(&mut draft.rm_bump_invert_u, "Invert U");
-                                        ui.checkbox(&mut draft.rm_bump_invert_v, "Invert V");
-                                        ui.checkbox(&mut draft.rm_bump_refit, "Refit (txmake)");
-                                    });
-                                    ui.end_row();
-                                });
-                        }
-
-                        SettingsTab::Patterns => {
-                            ui.label(RichText::new("Suffix Patterns").strong());
-                            egui::Grid::new("suffix_grid")
-                                .num_columns(2)
-                                .spacing([12.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label("raw:");
-                                    ui.text_edit_singleline(&mut draft.raw_pattern);
-                                    ui.end_row();
-                                    ui.label("lin_srgb:");
-                                    ui.text_edit_singleline(&mut draft.lin_srgb_pattern);
-                                    ui.end_row();
-                                    ui.label("acescg:");
-                                    ui.text_edit_singleline(&mut draft.acescg_pattern);
-                                    ui.end_row();
-                                    ui.label("srgb_texture:");
-                                    ui.text_edit_singleline(&mut draft.srgb_texture_pattern);
-                                    ui.end_row();
-                                });
-
-                            ui.add_space(10.0);
+                        // Clean unified custom header
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Custom Name Substrings (comma-separated)").strong(),
+                                RichText::new("Settings")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(COLOR_TEXT),
                             );
-                            egui::Grid::new("custom_grid")
-                                .num_columns(2)
-                                .spacing([12.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label("raw:");
-                                    ui.text_edit_singleline(&mut draft.custom_raw);
-                                    ui.end_row();
-                                    ui.label("lin_srgb:");
-                                    ui.text_edit_singleline(&mut draft.custom_lin_srgb);
-                                    ui.end_row();
-                                    ui.label("acescg:");
-                                    ui.text_edit_singleline(&mut draft.custom_acescg);
-                                    ui.end_row();
-                                    ui.label("srgb_texture:");
-                                    ui.text_edit_singleline(&mut draft.custom_srgb_texture);
-                                    ui.end_row();
-                                });
-                        }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if window_control_btn(ui, "×", true).clicked() {
+                                    cancel_clicked = true;
+                                }
+                            });
+                        });
 
-                        SettingsTab::Environment => {
-                            ui.label(
-                                RichText::new("Leave override blank to read from the system environment or auto-detect RenderMan.")
-                                    .small()
-                                    .color(COLOR_MUTED),
-                            );
-                            ui.add_space(6.0);
-                            egui::Grid::new("env_grid")
-                                .num_columns(3)
-                                .spacing([8.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.strong("Role");
-                                    ui.strong("Env Var");
-                                    ui.strong("Override Path");
-                                    ui.end_row();
+                        ui.add_space(12.0);
 
-                                    let rows = [
-                                        ("IMAKETX", &mut draft.env_imaketx, &mut draft.override_imaketx),
-                                        ("ARNOLD", &mut draft.env_arnold, &mut draft.override_arnold),
-                                        ("OIIOTOOL", &mut draft.env_oiiotool, &mut draft.override_oiiotool),
-                                        ("RENDERMAN", &mut draft.env_renderman, &mut draft.override_renderman),
-                                        ("OCIO", &mut draft.env_ocio, &mut draft.override_ocio),
-                                        ("HFS", &mut draft.env_hfs, &mut draft.override_hfs),
-                                    ];
-                                    for (role, name, ov) in rows {
-                                        ui.label(role);
-                                        ui.add(egui::TextEdit::singleline(name).desired_width(120.0));
-                                        ui.add(egui::TextEdit::singleline(ov).desired_width(240.0));
-                                        ui.end_row();
-                                    }
-                                });
-
-                            ui.add_space(10.0);
-                            let rman = detect_renderman_for_settings(&self.settings);
-                            let ocio = resolve_ocio_info(&self.settings, &rman);
-                            let rm_label = resolve_renderman_tool(&self.settings)
-                                .map(|r| format!("{} ({})", r.kind.label(), r.binary.display()))
-                                .unwrap_or_else(|| "<Not found>".to_string());
-                            let ocio_label = ocio
-                                .path
-                                .as_ref()
-                                .map(|p| {
-                                    format!(
-                                        "{} ({} -> {})",
-                                        p.display(),
-                                        ocio.source,
-                                        ocio.target_canonical_name()
-                                    )
+                        // Crisp pill tab bar
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (tab, label) in [
+                                (SettingsTab::General, "General"),
+                                (SettingsTab::RenderMan, "RenderMan / OIIO"),
+                                (SettingsTab::Patterns, "Patterns"),
+                                (SettingsTab::Environment, "Environment"),
+                            ] {
+                                let active = self.settings_tab == tab;
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.5)
+                                        .color(if active { Color32::WHITE } else { COLOR_MUTED }),
+                                )
+                                .fill(if active {
+                                    COLOR_PRIMARY
+                                } else {
+                                    Color32::TRANSPARENT
                                 })
-                                .unwrap_or_else(|| "<Not set>".to_string());
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active {
+                                        COLOR_PRIMARY
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(0.0, 28.0));
+                                if ui.add(btn).clicked() {
+                                    self.settings_tab = tab;
+                                }
+                            }
+                        });
 
-                            Frame::new()
-                                .fill(COLOR_SURFACE)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(egui::Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(format!("RenderMan tool: {rm_label}")).small().color(COLOR_MUTED));
-                                    ui.label(RichText::new(format!("Active OCIO:    {ocio_label}")).small().color(COLOR_MUTED));
-                                });
-                        }
-                    });
+                        ui.add_space(10.0);
+                        draw_hairline(ui, COLOR_HAIRLINE);
+                        ui.add_space(14.0);
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "Save", Vec2::new(80.0, 28.0)).clicked() {
-                        save_clicked = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel_clicked = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Run Self-Test").clicked() {
-                            run_selftest_clicked = true;
-                        }
+                        let Some(draft) = &mut self.settings_draft else {
+                            return;
+                        };
+
+                        let scroll_h = (inner_h - 144.0).max(240.0);
+                        let label_col_w = 136.0;
+                        let field_w = (inner_w - label_col_w - 22.0).max(260.0);
+                        let browse_field_w = (field_w - 78.0).max(180.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_body_scroll")
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 11.0);
+                                match self.settings_tab {
+                                    SettingsTab::General => {
+                                        setting_row(ui, label_col_w, "Default renderer", |ui| {
+                                            egui::ComboBox::from_id_salt("default_renderer_combo")
+                                                .width(240.0)
+                                                .selected_text(draft.default_renderer.label())
+                                                .show_ui(ui, |ui| {
+                                                    for fmt in TargetFormat::ALL {
+                                                        ui.selectable_value(
+                                                            &mut draft.default_renderer,
+                                                            fmt,
+                                                            fmt.label(),
+                                                        );
+                                                    }
+                                                });
+                                        });
+
+                                        setting_row(ui, label_col_w, "Parallel workers", |ui| {
+                                            ui.add_sized(
+                                                [64.0, 26.0],
+                                                egui::DragValue::new(&mut draft.batch_size)
+                                                    .range(1..=64),
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Compression", |ui| {
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.use_compression,
+                                                "Enable compression (DWAA Arnold / RenderMan)",
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "TIF / TIFF color", |ui| {
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.tif_srgb,
+                                                "Treat TIF/TIFF color maps as sRGB",
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Verification", |ui| {
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.verify_outputs,
+                                                "Verify written textures via oiiotool --info -v",
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Output directory", |ui| {
+                                            ui.add_sized(
+                                                [browse_field_w, 28.0],
+                                                egui::TextEdit::singleline(&mut draft.output_dir)
+                                                    .hint_text("Blank = next to source image")
+                                                    .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                            if slate_button(ui, "Browse", Vec2::new(68.0, 28.0))
+                                                .clicked()
+                                                && let Some(dir) = rfd::FileDialog::new()
+                                                    .set_title("Select Output Directory")
+                                                    .pick_folder()
+                                            {
+                                                draft.output_dir =
+                                                    dir.to_string_lossy().to_string();
+                                            }
+                                        });
+
+                                        setting_row(ui, label_col_w, "OCIO config", |ui| {
+                                            ui.add_sized(
+                                                [browse_field_w, 28.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.ocio_config_override,
+                                                )
+                                                .hint_text("Blank = Auto ($OCIO / RenderMan)")
+                                                .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                            if slate_button(ui, "Browse", Vec2::new(68.0, 28.0))
+                                                .clicked()
+                                                && let Some(file) = rfd::FileDialog::new()
+                                                    .set_title("Select config.ocio")
+                                                    .add_filter("OCIO Config", &["ocio"])
+                                                    .pick_file()
+                                            {
+                                                draft.ocio_config_override =
+                                                    file.to_string_lossy().to_string();
+                                            }
+                                        });
+                                    }
+
+                                    SettingsTab::RenderMan => {
+                                        setting_row(ui, label_col_w, "Backend", |ui| {
+                                            egui::ComboBox::from_id_salt("settings_rm_backend")
+                                                .width(310.0)
+                                                .selected_text(draft.rm_backend.label())
+                                                .show_ui(ui, |ui| {
+                                                    for b in RenderManBackend::ALL {
+                                                        ui.selectable_value(
+                                                            &mut draft.rm_backend,
+                                                            b,
+                                                            b.label(),
+                                                        );
+                                                    }
+                                                });
+                                        });
+
+                                        setting_row(ui, label_col_w, "EXR compression", |ui| {
+                                            egui::ComboBox::from_id_salt("settings_rm_comp")
+                                                .width(120.0)
+                                                .selected_text(&draft.rm_compression)
+                                                .show_ui(ui, |ui| {
+                                                    for c in [
+                                                        "zip", "zips", "piz", "pxr24", "rle",
+                                                        "dwaa", "dwab", "none",
+                                                    ] {
+                                                        ui.selectable_value(
+                                                            &mut draft.rm_compression,
+                                                            c.to_string(),
+                                                            c,
+                                                        );
+                                                    }
+                                                });
+                                        });
+
+                                        setting_row(ui, label_col_w, "DWAA level", |ui| {
+                                            ui.add_sized(
+                                                [68.0, 26.0],
+                                                egui::DragValue::new(&mut draft.rm_dwa_level)
+                                                    .range(0.0..=500.0)
+                                                    .speed(1.0),
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Wrap S / T", |ui| {
+                                            egui::ComboBox::from_id_salt("wrap_s_combo")
+                                                .width(110.0)
+                                                .selected_text(&draft.rm_wrap_s)
+                                                .show_ui(ui, |ui| {
+                                                    for w in
+                                                        ["periodic", "clamp", "black", "mirror"]
+                                                    {
+                                                        ui.selectable_value(
+                                                            &mut draft.rm_wrap_s,
+                                                            w.to_string(),
+                                                            w,
+                                                        );
+                                                    }
+                                                });
+                                            egui::ComboBox::from_id_salt("wrap_t_combo")
+                                                .width(110.0)
+                                                .selected_text(&draft.rm_wrap_t)
+                                                .show_ui(ui, |ui| {
+                                                    for w in
+                                                        ["periodic", "clamp", "black", "mirror"]
+                                                    {
+                                                        ui.selectable_value(
+                                                            &mut draft.rm_wrap_t,
+                                                            w.to_string(),
+                                                            w,
+                                                        );
+                                                    }
+                                                });
+                                        });
+
+                                        setting_row(ui, label_col_w, "Resize pow2", |ui| {
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.rm_resize,
+                                                "Resize to power-of-2",
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Channel optimize", |ui| {
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.rm_optimize_channels,
+                                                "opaque / constant-color / monochrome detect",
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Output naming", |ui| {
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.rm_keep_source_ext,
+                                                "Keep source extension (e.g. foo.png.tex)",
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Filter override", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(&mut draft.rm_filter)
+                                                    .hint_text(
+                                                        "Blank = catmull-rom / gaussian / box",
+                                                    )
+                                                    .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+
+                                        ui.add_space(6.0);
+                                        draw_hairline(ui, COLOR_HAIRLINE);
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("BUMP ROUGHNESS (.B2R)")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(COLOR_DIM),
+                                        );
+
+                                        setting_row(ui, label_col_w, "Scale factor", |ui| {
+                                            ui.add_sized(
+                                                [68.0, 26.0],
+                                                egui::DragValue::new(&mut draft.rm_bump_scale)
+                                                    .range(0.01..=50.0)
+                                                    .speed(0.1),
+                                            );
+                                        });
+
+                                        setting_row(ui, label_col_w, "Polarity", |ui| {
+                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                            modern_checkbox(ui, &mut draft.rm_bump_invert, "Invert");
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.rm_bump_invert_u,
+                                                "Invert U",
+                                            );
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.rm_bump_invert_v,
+                                                "Invert V",
+                                            );
+                                            modern_checkbox(
+                                                ui,
+                                                &mut draft.rm_bump_refit,
+                                                "Refit (txmake)",
+                                            );
+                                        });
+                                    }
+
+                                    SettingsTab::Patterns => {
+                                        ui.label(
+                                            RichText::new("SUFFIX PATTERNS")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(COLOR_DIM),
+                                        );
+                                        setting_row(ui, label_col_w, "raw", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(&mut draft.raw_pattern)
+                                                    .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+                                        setting_row(ui, label_col_w, "lin_srgb", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.lin_srgb_pattern,
+                                                )
+                                                .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+                                        setting_row(ui, label_col_w, "acescg", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.acescg_pattern,
+                                                )
+                                                .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+                                        setting_row(ui, label_col_w, "srgb_texture", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.srgb_texture_pattern,
+                                                )
+                                                .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+
+                                        ui.add_space(6.0);
+                                        draw_hairline(ui, COLOR_HAIRLINE);
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("CUSTOM NAME SUBSTRINGS (COMMA-SEPARATED)")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(COLOR_DIM),
+                                        );
+                                        setting_row(ui, label_col_w, "raw", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(&mut draft.custom_raw)
+                                                    .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+                                        setting_row(ui, label_col_w, "lin_srgb", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.custom_lin_srgb,
+                                                )
+                                                .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+                                        setting_row(ui, label_col_w, "acescg", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.custom_acescg,
+                                                )
+                                                .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+                                        setting_row(ui, label_col_w, "srgb_texture", |ui| {
+                                            ui.add_sized(
+                                                [field_w, 28.0],
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.custom_srgb_texture,
+                                                )
+                                                .margin(egui::Margin::symmetric(8, 5)),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+
+                                    SettingsTab::Environment => {
+                                        let role_w = 96.0;
+                                        let var_w = 136.0;
+                                        let ov_w = (inner_w - role_w - var_w - 36.0).max(190.0);
+
+                                        ui.label(
+                                            RichText::new(
+                                                "Leave override blank to read from system environment or auto-detect RenderMan.",
+                                            )
+                                            .size(11.5)
+                                            .color(COLOR_MUTED),
+                                        );
+
+                                        ui.horizontal(|ui| {
+                                            left_label(ui, role_w, "ROLE", COLOR_DIM, 10.0);
+                                            left_label(ui, var_w, "ENV VAR", COLOR_DIM, 10.0);
+                                            left_label(ui, ov_w, "OVERRIDE PATH", COLOR_DIM, 10.0);
+                                        });
+
+                                        let rows = [
+                                            (
+                                                "IMAKETX",
+                                                &mut draft.env_imaketx,
+                                                &mut draft.override_imaketx,
+                                            ),
+                                            (
+                                                "ARNOLD",
+                                                &mut draft.env_arnold,
+                                                &mut draft.override_arnold,
+                                            ),
+                                            (
+                                                "OIIOTOOL",
+                                                &mut draft.env_oiiotool,
+                                                &mut draft.override_oiiotool,
+                                            ),
+                                            (
+                                                "RENDERMAN",
+                                                &mut draft.env_renderman,
+                                                &mut draft.override_renderman,
+                                            ),
+                                            (
+                                                "OCIO",
+                                                &mut draft.env_ocio,
+                                                &mut draft.override_ocio,
+                                            ),
+                                            ("HFS", &mut draft.env_hfs, &mut draft.override_hfs),
+                                        ];
+                                        for (role, name, ov) in rows {
+                                            ui.horizontal(|ui| {
+                                                left_label(ui, role_w, role, COLOR_LABEL, 12.0);
+                                                ui.add_sized(
+                                                    [var_w, 28.0],
+                                                    egui::TextEdit::singleline(name)
+                                                        .margin(egui::Margin::symmetric(8, 5)),
+                                                );
+                                                ui.add_sized(
+                                                    [ov_w, 28.0],
+                                                    egui::TextEdit::singleline(ov)
+                                                        .margin(egui::Margin::symmetric(8, 5)),
+                                                );
+                                            });
+                                        }
+
+                                        ui.add_space(4.0);
+                                        let rman = detect_renderman_for_settings(&self.settings);
+                                        let ocio = resolve_ocio_info(&self.settings, &rman);
+                                        let rm_label = resolve_renderman_tool(&self.settings)
+                                            .map(|r| {
+                                                format!("{} ({})", r.kind.label(), r.binary.display())
+                                            })
+                                            .unwrap_or_else(|| "<Not found>".to_string());
+                                        let ocio_label = ocio
+                                            .path
+                                            .as_ref()
+                                            .map(|p| {
+                                                format!(
+                                                    "{} ({} -> {})",
+                                                    p.display(),
+                                                    ocio.source,
+                                                    ocio.target_canonical_name()
+                                                )
+                                            })
+                                            .unwrap_or_else(|| "<Not set>".to_string());
+
+                                        Frame::new()
+                                            .fill(COLOR_BG)
+                                            .stroke(Stroke::new(1.0_f32, COLOR_HAIRLINE))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "RenderMan: {rm_label}"
+                                                    ))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(COLOR_MUTED),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "OCIO:      {ocio_label}"
+                                                    ))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(COLOR_MUTED),
+                                                );
+                                            });
+                                    }
+                                }
+                            });
+
+                        // Footer pinned cleanly at bottom
+                        ui.add_space(12.0);
+                        draw_hairline(ui, COLOR_HAIRLINE);
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, "Save", Vec2::new(92.0, 32.0)).clicked() {
+                                save_clicked = true;
+                            }
+                            if slate_button(ui, "Cancel", Vec2::new(82.0, 32.0)).clicked() {
+                                cancel_clicked = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(4.0);
+                                if slate_button(ui, "Run Self-Test", Vec2::new(116.0, 32.0))
+                                    .clicked()
+                                {
+                                    run_selftest_clicked = true;
+                                }
+                            });
+                        });
                     });
-                });
             });
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel_clicked = true;
+        }
 
         if save_clicked {
             if let Some(draft) = self.settings_draft.take() {
@@ -989,18 +1247,22 @@ impl TxConverterApp {
                         self.log("Settings saved.");
                     }
                     Err(e) => {
-                        self.status_banner = Some((format!("Error saving settings: {e}"), COLOR_DANGER));
+                        self.status_banner =
+                            Some((format!("Error saving settings: {e}"), COLOR_DANGER));
                         self.log(format!("Error saving settings: {e}"));
                     }
                 }
+                self.refresh_connections();
                 let env_str = format_env_status(&self.settings);
                 self.log(env_str);
                 self.refresh_items();
             }
             self.show_settings = false;
-        } else if cancel_clicked || !open {
+            ctx.request_repaint();
+        } else if cancel_clicked {
             self.show_settings = false;
             self.settings_draft = None;
+            ctx.request_repaint();
         }
 
         if run_selftest_clicked {
@@ -1025,6 +1287,7 @@ impl TxConverterApp {
                     COLOR_DANGER,
                 ));
             }
+            ctx.request_repaint();
         }
     }
 }
@@ -1035,285 +1298,480 @@ impl eframe::App for TxConverterApp {
         self.handle_dropped_files(ctx);
 
         let mut options_changed = false;
+        let mut open_env_settings = false;
 
-        // ── Minimal Top Bar ──
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                Frame::new()
-                    .fill(COLOR_SURFACE)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
+        // Outer borderless window shell (opaque viewport avoids Linux X11/Wayland
+        // transparent-surface double-click / frame-presentation glitches).
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("TX CONVERTER")
-                            .size(15.0)
-                            .strong()
-                            .color(COLOR_TEXT),
-                    );
-                    ui.add_space(12.0);
+                let outer_rect = ui.max_rect();
 
-                    for fmt in [
-                        TargetFormat::ArnoldTx,
-                        TargetFormat::RenderManTex,
-                        TargetFormat::HoudiniRat,
-                    ] {
-                        if ui
-                            .selectable_value(&mut self.target, fmt, fmt.label())
-                            .changed()
-                        {
-                            options_changed = true;
-                        }
-                    }
+                let painter = ui.painter();
+                painter.rect(
+                    outer_rect,
+                    CornerRadius::ZERO,
+                    COLOR_BG,
+                    Stroke::new(1.0_f32, COLOR_BORDER),
+                    StrokeKind::Inside,
+                );
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Settings").clicked() {
-                            self.settings_draft = Some(SettingsDraft::from_settings(&self.settings));
-                            self.show_settings = true;
-                        }
-                        let log_label = if self.has_log_errors {
-                            RichText::new("Log !").color(COLOR_DANGER).strong()
-                        } else if self.show_log {
-                            RichText::new("Hide Log").color(COLOR_PRIMARY)
-                        } else {
-                            RichText::new("Log")
-                        };
-                        if ui.button(log_label).clicked() {
-                            self.show_log = !self.show_log;
-                            if self.show_log {
-                                self.has_log_errors = false;
-                            }
-                        }
-                    });
-                });
-            });
-
-        // ── Clean Bottom Action Bar ──
-        egui::TopBottomPanel::bottom("bottom_bar")
-            .frame(
-                Frame::new()
-                    .fill(COLOR_SURFACE)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ctx, |ui| {
-                let frac = if self.progress_total > 0 {
-                    self.progress_done as f32 / self.progress_total as f32
-                } else {
-                    0.0
-                };
-                if self.is_running || self.progress_total > 0 {
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_height(6.0)
-                            .animate(self.is_running),
-                    );
-                    ui.add_space(6.0);
+                if !self.show_settings {
+                    handle_frameless_resize(ctx, outer_rect);
                 }
 
-                ui.horizontal(|ui| {
-                    if let Some((ref msg, color)) = self.status_banner {
-                        ui.label(RichText::new(msg).small().color(color));
-                    } else {
-                        let pending = self
-                            .queue
-                            .iter()
-                            .filter(|i| i.state.needs_conversion())
-                            .count();
-                        let up_to_date = self
-                            .queue
-                            .iter()
-                            .filter(|i| matches!(i.state, ItemState::UpToDate | ItemState::Done))
-                            .count();
-                        ui.label(
-                            RichText::new(format!(
-                                "{} textures · {} pending · {} up to date",
-                                self.queue.len(),
-                                pending,
-                                up_to_date
-                            ))
-                            .small()
-                            .color(COLOR_MUTED),
-                        );
-                    }
+                let content_rect = outer_rect.shrink(1.0);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.is_running {
-                            let cancel_btn = egui::Button::new(
-                                RichText::new("Cancel").color(Color32::WHITE).strong(),
-                            )
-                            .fill(COLOR_DANGER)
-                            .corner_radius(CornerRadius::same(16))
-                            .min_size(Vec2::new(96.0, 32.0));
-                            if ui.add(cancel_btn).clicked()
-                                && let Some(token) = &self.cancel_token
-                            {
-                                token.cancel();
-                                self.status_banner =
-                                    Some(("Cancelling active conversions...".into(), COLOR_WARN));
-                                self.log("Cancellation requested — stopping active workers.");
-                            }
-                        } else {
-                            let conv_updated = ui.add_enabled(
-                                !self.queue.is_empty() || !self.folder_path.trim().is_empty(),
-                                egui::Button::new(
-                                    RichText::new("Convert Updated")
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(COLOR_PRIMARY)
-                                .corner_radius(CornerRadius::same(16))
-                                .min_size(Vec2::new(132.0, 32.0)),
-                            );
-                            if conv_updated.clicked() {
-                                self.start_conversion(ctx, true);
-                            }
-
-                            let conv_all = ui.add_enabled(
-                                !self.queue.is_empty() || !self.folder_path.trim().is_empty(),
-                                egui::Button::new(RichText::new("Convert All").color(COLOR_TEXT))
-                                    .corner_radius(CornerRadius::same(16))
-                                    .min_size(Vec2::new(96.0, 32.0)),
-                            );
-                            if conv_all.clicked() {
-                                self.start_conversion(ctx, false);
-                            }
-                        }
-                    });
-                });
-            });
-
-        // ── Main Content Area ──
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(COLOR_BG)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
-            )
-            .show(ctx, |ui| {
-                // 1) Compact Source Row
-                ui.horizontal(|ui| {
-                    let edit = egui::TextEdit::singleline(&mut self.folder_path)
-                        .hint_text("Drop textures, folder, or scene (.ma / .usda / .hip / .mtlx)...")
-                        .desired_width((ui.available_width() - 210.0).max(160.0));
-                    let resp = ui.add(edit);
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.scan_folder(true);
-                    }
-                    if ui.button("Folder").clicked() {
-                        self.pick_folder();
-                    }
-                    if ui.button("Scene").clicked() {
-                        self.pick_and_parse_scene();
-                    }
-                    if ui.button("Scan").clicked() {
-                        self.scan_folder(true);
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // 2) Single Clean Everyday Toggle Row (deep settings stay in Config/Settings)
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.include_subfolders, "Subfolders");
-                    if self.target == TargetFormat::RenderManTex
-                        && ui
-                            .checkbox(&mut self.use_renderman_bumprough, "Bump Rough (.b2r)")
-                            .changed()
+                    // ── 1) Custom Frameless Title Bar ──
+                    // Keep the drag zone strictly on the left/empty title area so it NEVER
+                    // overlaps or steals clicks from Log / Settings / Minimize / Close!
+                    let title_rect = Rect::from_min_size(
+                        content_rect.min,
+                        Vec2::new(content_rect.width(), 48.0),
+                    );
+                    let buttons_reserve_w = 240.0;
+                    let drag_zone = Rect::from_min_max(
+                        Pos2::new(title_rect.left() + 6.0, title_rect.top() + 6.0),
+                        Pos2::new(
+                            (title_rect.right() - buttons_reserve_w).max(title_rect.left() + 80.0),
+                            title_rect.bottom(),
+                        ),
+                    );
+                    if !self.show_settings
+                        && ctx.input(|i| {
+                            i.pointer.primary_pressed()
+                                && i.pointer.interact_pos().is_some_and(|p| drag_zone.contains(p))
+                        })
                     {
-                        options_changed = true;
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
-                    if ui.checkbox(&mut self.hdri_mode, "HDRI 32f").changed() {
-                        options_changed = true;
-                    }
-                    if ui.checkbox(&mut self.env_latlong, "Env LatLong").changed() {
-                        options_changed = true;
-                    }
-                    if ui.checkbox(&mut self.add_suffix, "Add Suffix").changed() {
-                        options_changed = true;
-                    }
-                    if ui
-                        .checkbox(&mut self.rename_to_acescg, "ACEScg Name")
-                        .changed()
-                    {
-                        options_changed = true;
-                    }
-                });
 
-                ui.add_space(8.0);
-
-                // 3) Clean Queue List
-                let log_height = if self.show_log { 170.0 } else { 0.0 };
-                let queue_height = (ui.available_height() - log_height - 10.0).max(180.0);
-
-                Frame::new()
-                    .fill(COLOR_PANEL)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_height(queue_height);
-
-                        if self.queue.is_empty() {
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(title_rect.shrink2(Vec2::new(20.0, 0.0))),
+                        |ui| {
                             ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Drop texture files, folders, or scene files here\nor pick a Folder / Scene above",
-                                    )
-                                    .color(COLOR_MUTED)
-                                    .size(14.0),
-                                );
+                                ui.horizontal(|ui| {
+                                    if let Some(ref tex) = self.logo_texture {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(Vec2::splat(24.0))
+                                                .corner_radius(CornerRadius::same(4)),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("TX CONVERTER")
+                                            .size(14.5)
+                                            .strong()
+                                            .color(COLOR_TEXT),
+                                    );
+                                    ui.label(RichText::new("v2.0.0").size(11.5).color(COLOR_DIM));
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if window_control_btn(ui, "×", true).clicked() {
+                                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                                            }
+                                            if window_control_btn(ui, "−", false).clicked() {
+                                                ctx.send_viewport_cmd(ViewportCommand::Minimized(
+                                                    true,
+                                                ));
+                                            }
+
+                                            let (sep_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(10.0, 16.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    Pos2::new(sep_rect.center().x, sep_rect.top()),
+                                                    Pos2::new(
+                                                        sep_rect.center().x,
+                                                        sep_rect.bottom(),
+                                                    ),
+                                                ],
+                                                Stroke::new(1.0_f32, COLOR_BORDER),
+                                            );
+
+                                            if header_action_btn(ui, "Settings", false).clicked() {
+                                                self.open_settings(SettingsTab::General);
+                                            }
+                                            let log_label = if self.has_log_errors {
+                                                "Log !"
+                                            } else if self.show_log {
+                                                "Log"
+                                            } else {
+                                                "Show Log"
+                                            };
+                                            if header_action_btn(ui, log_label, self.has_log_errors)
+                                                .clicked()
+                                            {
+                                                self.show_log = !self.show_log;
+                                                if self.show_log {
+                                                    self.has_log_errors = false;
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
                             });
-                        } else {
-                            // Queue header bar
+                        },
+                    );
+
+                    ui.advance_cursor_after_rect(title_rect);
+                    draw_hairline(ui, COLOR_HAIRLINE);
+
+                    // ── 2) Full-Width 3-Tab Renderer Strip ──
+                    let body_w = (content_rect.width() - 40.0).max(260.0);
+                    let card_inner_w = (body_w - 24.0).max(200.0);
+                    Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin::symmetric(20, 0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(body_w);
+                            ui.set_max_width(body_w);
+                            let tab_width = body_w / 3.0;
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Texture Queue").strong().color(COLOR_TEXT));
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for fmt in TargetFormat::ALL {
+                                    let selected = self.target == fmt;
+                                    if renderer_tab(ui, fmt.label(), selected, tab_width).clicked()
+                                        && !selected
+                                    {
+                                        self.target = fmt;
+                                        options_changed = true;
+                                    }
+                                }
+                            });
+                        });
+                    draw_hairline(ui, COLOR_HAIRLINE);
+
+                    // ── 3) Bottom Pinned Action Bar + Strictly Bounded Middle Body ──
+                    let body_top = ui.cursor().top();
+                    let has_progress = self.is_running || self.progress_total > 0;
+                    let has_banner = self.status_banner.is_some();
+                    let bottom_h = 66.0
+                        + if has_progress { 14.0 } else { 0.0 }
+                        + if has_banner { 22.0 } else { 0.0 };
+
+                    let bottom_rect = Rect::from_min_max(
+                        Pos2::new(
+                            content_rect.left(),
+                            (content_rect.bottom() - bottom_h).max(body_top + 120.0),
+                        ),
+                        content_rect.max,
+                    );
+                    let middle_rect = Rect::from_min_max(
+                        Pos2::new(content_rect.left(), body_top),
+                        Pos2::new(content_rect.right(), bottom_rect.top()),
+                    );
+                    let body_rect = Rect::from_min_max(
+                        Pos2::new(middle_rect.left() + 20.0, middle_rect.top() + 14.0),
+                        Pos2::new(middle_rect.right() - 20.0, middle_rect.bottom() - 6.0),
+                    );
+
+                    // Middle Body (strictly fixed width; ONLY Textures and Log scroll internally)
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                        ui.set_min_width(body_w);
+                        ui.set_max_width(body_w);
+
+                        // Source path + Choose Folder
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(body_w);
+                            ui.set_max_width(body_w);
+                            let btn_w = 116.0;
+                            let input_w = (body_w - btn_w - 8.0).max(160.0);
+                            let resp = ui.add_sized(
+                                [input_w, 34.0],
+                                egui::TextEdit::singleline(&mut self.folder_path)
+                                    .hint_text("/path/to/textures/folder/ or drop files here...")
+                                    .margin(egui::Margin::symmetric(10, 8)),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.scan_folder(true);
+                            }
+                            if slate_button(ui, "Choose Folder", Vec2::new(btn_w, 34.0)).clicked() {
+                                self.pick_folder();
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        // Subfolders + Load Textures
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(body_w);
+                            ui.set_max_width(body_w);
+                            modern_checkbox(
+                                ui,
+                                &mut self.include_subfolders,
+                                "Include Subfolders",
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if slate_button(ui, "Load Textures", Vec2::new(116.0, 30.0))
+                                        .clicked()
+                                    {
+                                        self.scan_folder(true);
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+
+                        // Everyday Options Strip (strictly bounded to body_w so switching
+                        // renderers NEVER expands the layout or tables below)
+                        ui.label(
+                            RichText::new("OPTIONS")
+                                .size(10.5)
+                                .strong()
+                                .color(COLOR_DIM),
+                        );
+                        ui.add_space(6.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(body_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                            |ui| {
+                                ui.set_max_width(body_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                if self.target == TargetFormat::RenderManTex
+                                    && toggle_chip(
+                                        ui,
+                                        &mut self.use_renderman_bumprough,
+                                        "Bump Rough",
+                                    )
+                                {
+                                    options_changed = true;
+                                }
+                                if toggle_chip(ui, &mut self.hdri_mode, "HDRI 32f") {
+                                    options_changed = true;
+                                }
+                                if toggle_chip(ui, &mut self.env_latlong, "Env LatLong") {
+                                    options_changed = true;
+                                }
+                                if toggle_chip(ui, &mut self.add_suffix, "Add Suffix") {
+                                    options_changed = true;
+                                }
+                                if toggle_chip_with_tooltip(
+                                    ui,
+                                    &mut self.rename_to_acescg,
+                                    "Rename to _acescg",
+                                    "Replace the color space suffix on converted output filenames with _acescg",
+                                ) {
+                                    options_changed = true;
+                                }
+                            },
+                        );
+
+                        ui.add_space(12.0);
+
+                        // Allocate exact remaining height cleanly between Main Card and Log Card
+                        let avail_for_cards = ui.available_height().max(120.0);
+                        let (main_section_h, log_section_h) = if self.show_log {
+                            let log_h = (avail_for_cards * 0.36).clamp(112.0, 168.0);
+                            let main_h = (avail_for_cards - log_h - 10.0).max(96.0);
+                            (main_h, log_h)
+                        } else {
+                            (avail_for_cards, 0.0)
+                        };
+
+                        // ── Startup Connections OR Textures List ──
+                        let main_card_inner_h = (main_section_h - 38.0).max(60.0);
+                        if self.queue.is_empty() {
+                            let connected = self.connections.iter().filter(|c| c.connected).count();
+                            let total = self.connections.len();
+
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(body_w);
+                                ui.set_max_width(body_w);
+                                ui.label(
+                                    RichText::new("CONNECTIONS")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(COLOR_DIM),
+                                );
+                                let count_color = if connected == total {
+                                    COLOR_SUCCESS
+                                } else if connected > 0 {
+                                    COLOR_WARN
+                                } else {
+                                    COLOR_DANGER
+                                };
+                                ui.label(
+                                    RichText::new(format!("{connected}/{total} ready"))
+                                        .size(11.0)
+                                        .color(count_color),
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("Clear").clicked() && !self.is_running {
-                                            self.queue.clear();
-                                            self.status_banner = None;
-                                        }
-                                        if ui.small_button("Refresh").clicked() && !self.is_running {
-                                            self.refresh_items();
+                                        ui.add_space(4.0);
+                                        if subtle_mini_btn(ui, "Re-check").clicked() {
+                                            self.refresh_connections();
+                                            let env_str = format_env_status(&self.settings);
+                                            self.log(env_str);
                                         }
                                     },
                                 );
                             });
-                            ui.separator();
+                            ui.add_space(6.0);
 
-                            let mut cs_edited = false;
-                            egui::ScrollArea::vertical()
-                                .id_salt("queue_scroll")
-                                .max_height((queue_height - 42.0).max(120.0))
+                            Frame::new()
+                                .fill(COLOR_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, COLOR_HAIRLINE))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
-                                    egui::Grid::new("queue_table")
-                                        .num_columns(3)
-                                        .striped(true)
-                                        .spacing([12.0, 5.0])
-                                        .min_col_width(80.0)
+                                    ui.set_min_width(card_inner_w);
+                                    ui.set_max_width(card_inner_w);
+                                    ui.set_min_height(main_card_inner_h);
+                                    ui.set_max_height(main_card_inner_h);
+
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("connections_scroll")
+                                        .auto_shrink([false, false])
+                                        .max_height(main_card_inner_h)
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new("File").small().color(COLOR_MUTED));
-                                            ui.label(RichText::new("Color Space").small().color(COLOR_MUTED));
-                                            ui.label(RichText::new("Status").small().color(COLOR_MUTED));
-                                            ui.end_row();
+                                            ui.set_min_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
+                                            let conn_len = self.connections.len();
+                                            for (i, check) in self.connections.iter().enumerate() {
+                                                if connection_status_row(ui, check, card_inner_w)
+                                                    .clicked()
+                                                {
+                                                    open_env_settings = true;
+                                                }
+                                                if i + 1 < conn_len {
+                                                    draw_hairline_width(
+                                                        ui,
+                                                        card_inner_w,
+                                                        COLOR_HAIRLINE,
+                                                    );
+                                                }
+                                            }
 
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Drop textures, a folder, or a scene file anywhere to start",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(COLOR_DIM),
+                                                );
+                                            });
+                                        });
+                                });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(body_w);
+                                ui.set_max_width(body_w);
+                                ui.label(
+                                    RichText::new(format!("TEXTURES ({})", self.queue.len()))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(COLOR_DIM),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !self.is_running {
+                                            if subtle_mini_btn(ui, "Clear").clicked() {
+                                                self.queue.clear();
+                                                self.status_banner = None;
+                                                self.progress_done = 0;
+                                                self.progress_total = 0;
+                                            }
+                                            if subtle_mini_btn(ui, "Refresh").clicked() {
+                                                self.refresh_items();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(6.0);
+
+                            Frame::new()
+                                .fill(COLOR_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, COLOR_HAIRLINE))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(card_inner_w);
+                                    ui.set_max_width(card_inner_w);
+                                    ui.set_min_height(main_card_inner_h);
+                                    ui.set_max_height(main_card_inner_h);
+
+                                    let mut cs_edited = false;
+                                    let row_w = (card_inner_w - 12.0).max(200.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("textures_scroll")
+                                        .auto_shrink([false, false])
+                                        .max_height(main_card_inner_h)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(row_w);
+                                            ui.set_max_width(row_w);
+                                            let len = self.queue.len();
                                             for (idx, item) in self.queue.iter_mut().enumerate() {
-                                                let file_label = ui.label(item.file_name());
-                                                file_label.on_hover_text(format!(
-                                                    "Source: {}\nOutput: {}",
-                                                    item.path.display(),
-                                                    item.output_path.display()
-                                                ));
+                                                ui.horizontal(|ui| {
+                                                    ui.set_min_width(row_w);
+                                                    ui.set_max_width(row_w);
+                                                    ui.set_min_height(30.0);
+                                                    let combo_w = 152.0;
+                                                    let status_w = 96.0;
+                                                    let name_w =
+                                                        (row_w - combo_w - status_w - 20.0)
+                                                            .max(120.0);
+                                                    let name_resp = ui
+                                                        .allocate_ui_with_layout(
+                                                            Vec2::new(name_w, 24.0),
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.set_min_width(name_w);
+                                                                ui.set_max_width(name_w);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(
+                                                                            item.file_name(),
+                                                                        )
+                                                                        .color(COLOR_TEXT)
+                                                                        .size(12.5),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                            },
+                                                        )
+                                                        .inner;
+                                                    name_resp.on_hover_text(format!(
+                                                        "Source: {}\nOutput: {}",
+                                                        item.path.display(),
+                                                        item.output_path.display()
+                                                    ));
 
-                                                let cs_label = if item.cs_auto {
-                                                    format!("{} · auto", item.color_space.short_label())
-                                                } else {
-                                                    item.color_space.short_label().to_string()
-                                                };
-                                                let prev_cs = item.color_space;
-                                                let combo = egui::ComboBox::from_id_salt(("row_cs", idx))
-                                                    .width(138.0)
-                                                    .selected_text(cs_label)
+                                                    let cs_label = if item.cs_auto {
+                                                        format!(
+                                                            "{} · auto",
+                                                            item.color_space.short_label()
+                                                        )
+                                                    } else {
+                                                        item.color_space.short_label().to_string()
+                                                    };
+                                                    let prev_cs = item.color_space;
+                                                    let combo = egui::ComboBox::from_id_salt((
+                                                        "row_cs", idx,
+                                                    ))
+                                                    .width(combo_w)
+                                                    .selected_text(
+                                                        RichText::new(cs_label)
+                                                            .size(12.0)
+                                                            .color(COLOR_LABEL),
+                                                    )
                                                     .show_ui(ui, |ui| {
                                                         for cs in ColorSpace::ALL {
                                                             ui.selectable_value(
@@ -1323,85 +1781,226 @@ impl eframe::App for TxConverterApp {
                                                             );
                                                         }
                                                     });
-                                                combo.response.on_hover_text(&item.cs_reason);
-                                                if item.color_space != prev_cs {
-                                                    item.cs_auto = false;
-                                                    item.cs_reason = "manually set".to_string();
-                                                    cs_edited = true;
-                                                }
+                                                    combo.response.on_hover_text(&item.cs_reason);
+                                                    if item.color_space != prev_cs {
+                                                        item.cs_auto = false;
+                                                        item.cs_reason = "manually set".to_string();
+                                                        cs_edited = true;
+                                                    }
 
-                                                let status_color = match item.state {
-                                                    ItemState::Pending => COLOR_MUTED,
-                                                    ItemState::UpToDate | ItemState::Done => COLOR_SUCCESS,
-                                                    ItemState::NeedsUpdate => COLOR_WARN,
-                                                    ItemState::Converting => COLOR_PRIMARY,
-                                                    ItemState::Failed | ItemState::Collision => COLOR_DANGER,
-                                                };
-                                                let status_resp = ui.label(
-                                                    RichText::new(item.state.label())
-                                                        .color(status_color)
-                                                        .strong(),
-                                                );
-                                                if !item.detail.is_empty() {
-                                                    status_resp.on_hover_text(&item.detail);
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let status_color = match item.state {
+                                                                ItemState::Pending => COLOR_MUTED,
+                                                                ItemState::UpToDate
+                                                                | ItemState::Done => COLOR_SUCCESS,
+                                                                ItemState::NeedsUpdate => {
+                                                                    COLOR_WARN
+                                                                }
+                                                                ItemState::Converting => {
+                                                                    COLOR_PRIMARY
+                                                                }
+                                                                ItemState::Failed
+                                                                | ItemState::Collision => {
+                                                                    COLOR_DANGER
+                                                                }
+                                                            };
+                                                            let status_resp = ui.label(
+                                                                RichText::new(item.state.label())
+                                                                    .size(12.0)
+                                                                    .color(status_color),
+                                                            );
+                                                            if !item.detail.is_empty() {
+                                                                status_resp
+                                                                    .on_hover_text(&item.detail);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+
+                                                if idx + 1 < len {
+                                                    draw_hairline_width(ui, row_w, COLOR_HAIRLINE);
                                                 }
-                                                ui.end_row();
                                             }
                                         });
+
+                                    if cs_edited {
+                                        options_changed = true;
+                                    }
                                 });
-
-                            if cs_edited {
-                                options_changed = true;
-                            }
                         }
-                    });
 
-                // 4) Collapsible Log Drawer (only visible when toggled or on error)
-                if self.show_log {
-                    ui.add_space(8.0);
-                    Frame::new()
-                        .fill(COLOR_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_gray(65)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
+                        // ── Clean Scrollable Log Card ──
+                        if self.show_log {
+                            ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Log").small().strong().color(COLOR_TEXT));
+                                ui.set_min_width(body_w);
+                                ui.set_max_width(body_w);
+                                ui.label(
+                                    RichText::new("LOG")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(COLOR_DIM),
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("Clear").clicked() {
+                                        if subtle_mini_btn(ui, "Clear").clicked() {
                                             self.log_text.clear();
                                         }
-                                        if ui.small_button("Copy").clicked() {
+                                        if subtle_mini_btn(ui, "Copy").clicked() {
                                             ui.ctx().copy_text(self.log_text.clone());
-                                        }
-                                        if ui.small_button("Env Status").clicked() {
-                                            let env_str = format_env_status(&self.settings);
-                                            self.log(env_str);
                                         }
                                     },
                                 );
                             });
-                            egui::ScrollArea::vertical()
-                                .id_salt("log_scroll")
-                                .max_height(125.0)
-                                .stick_to_bottom(true)
+                            ui.add_space(5.0);
+
+                            let log_inner_h = (log_section_h - 38.0).max(58.0);
+                            Frame::new()
+                                .fill(COLOR_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, COLOR_HAIRLINE))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut self.log_text)
-                                            .font(egui::TextStyle::Monospace)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(6)
-                                            .interactive(false),
-                                    );
+                                    ui.set_min_width(card_inner_w);
+                                    ui.set_max_width(card_inner_w);
+                                    ui.set_min_height(log_inner_h);
+                                    ui.set_max_height(log_inner_h);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("env_log_scroll")
+                                        .auto_shrink([false, false])
+                                        .max_height(log_inner_h)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut self.log_text)
+                                                    .font(TextStyle::Monospace)
+                                                    .text_color(COLOR_LABEL)
+                                                    .frame(false)
+                                                    .desired_width(card_inner_w - 8.0)
+                                                    .desired_rows(3)
+                                                    .interactive(false),
+                                            );
+                                        });
                                 });
-                        });
-                }
+                        }
+                    });
+
+                    // ── 4) Pinned Bottom CTA Bar (always visible, never clipped!) ──
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(bottom_rect), |ui| {
+                        Frame::new()
+                            .fill(COLOR_BG)
+                            .inner_margin(egui::Margin::symmetric(20, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(body_w);
+                                ui.set_max_width(body_w);
+                                if has_progress {
+                                    let frac = if self.progress_total > 0 {
+                                        self.progress_done as f32 / self.progress_total as f32
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_width(body_w)
+                                            .desired_height(4.0)
+                                            .animate(self.is_running),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+
+                                if let Some((ref msg, color)) = self.status_banner {
+                                    ui.label(RichText::new(msg).size(11.5).color(color));
+                                    ui.add_space(6.0);
+                                }
+
+                                ui.horizontal(|ui| {
+                                    ui.set_min_width(body_w);
+                                    ui.set_max_width(body_w);
+                                    if self.is_running {
+                                        let cancel_btn = egui::Button::new(
+                                            RichText::new("Cancel Active Conversion")
+                                                .size(13.5)
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(COLOR_DANGER)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(Vec2::new(body_w, 38.0));
+                                        if ui.add(cancel_btn).clicked()
+                                            && let Some(token) = &self.cancel_token
+                                        {
+                                            token.cancel();
+                                            self.status_banner = Some((
+                                                "Cancelling active conversions...".into(),
+                                                COLOR_WARN,
+                                            ));
+                                            self.log(
+                                                "Cancellation requested — stopping active workers.",
+                                            );
+                                        }
+                                    } else {
+                                        let has_work = !self.queue.is_empty()
+                                            || !self.folder_path.trim().is_empty();
+                                        let secondary_w = 104.0;
+                                        let primary_w = (body_w - secondary_w - 8.0).max(160.0);
+
+                                        let conv_updated = ui.add_enabled(
+                                            has_work,
+                                            egui::Button::new(
+                                                RichText::new("▶  Process Textures")
+                                                    .size(13.5)
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(COLOR_PRIMARY)
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(primary_w, 38.0)),
+                                        );
+                                        if conv_updated
+                                            .on_hover_text("Convert pending and outdated textures")
+                                            .clicked()
+                                        {
+                                            self.start_conversion(ctx, true);
+                                        }
+
+                                        let conv_all = ui.add_enabled(
+                                            has_work,
+                                            egui::Button::new(
+                                                RichText::new("Force All")
+                                                    .size(12.5)
+                                                    .color(COLOR_TEXT),
+                                            )
+                                            .fill(COLOR_ELEVATED)
+                                            .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(secondary_w, 38.0)),
+                                        );
+                                        if conv_all
+                                            .on_hover_text("Re-convert every texture in the queue")
+                                            .clicked()
+                                        {
+                                            self.start_conversion(ctx, false);
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                });
             });
+
+        if open_env_settings {
+            self.open_settings(SettingsTab::Environment);
+            ctx.request_repaint();
+        }
 
         if options_changed && !self.is_running {
             self.refresh_items();
+            ctx.request_repaint();
         }
 
         // Drag-and-drop hover overlay
@@ -1413,40 +2012,581 @@ impl eframe::App for TxConverterApp {
             ));
             painter.rect_filled(
                 screen,
-                0.0,
-                Color32::from_rgba_unmultiplied(0x21, 0x96, 0xF3, 65),
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(0x4C, 0x74, 0xAD, 42),
+            );
+            painter.rect_stroke(
+                screen.shrink(6.0),
+                CornerRadius::same(4),
+                Stroke::new(1.5_f32, COLOR_PRIMARY),
+                StrokeKind::Inside,
             );
             painter.text(
                 screen.center(),
-                egui::Align2::CENTER_CENTER,
+                Align2::CENTER_CENTER,
                 "Drop textures, folder, or scene file",
-                egui::FontId::proportional(20.0),
+                FontId::proportional(19.0),
                 Color32::WHITE,
             );
         }
 
         self.render_settings_modal(ctx);
+
+        // Ensure any state change triggered on mouse-release renders immediately on the first click.
+        if ctx.input(|i| i.pointer.any_released()) {
+            ctx.request_repaint();
+        }
     }
 }
 
-fn primary_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
+/// Pixel-exact fixed-width left-aligned label so Settings columns always line up vertically.
+fn left_label(ui: &mut egui::Ui, width: f32, text: &str, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+    ui.painter().text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(size),
+        color,
+    );
+}
+
+/// Aligned two-column row for Settings panels.
+fn setting_row(
+    ui: &mut egui::Ui,
+    label_w: f32,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        left_label(ui, label_w, label, COLOR_LABEL, 12.5);
+        add_contents(ui);
+    });
+}
+
+/// Crisp, rounded-square modern checkbox (never collapses into an ugly dark circle).
+fn modern_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> bool {
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, COLOR_TEXT);
+    let box_sz = 16.0;
+    let gap = 8.0;
+    let total_w = box_sz + gap + galley.size().x;
+    let total_h = galley.size().y.max(box_sz) + 2.0;
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    let clicked = resp.clicked();
+    if clicked {
+        *checked = !*checked;
+    }
+
+    let p = ui.painter();
+    let cb_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + box_sz * 0.5, rect.center().y),
+        Vec2::splat(box_sz),
+    );
+
+    let (fill, stroke) = if *checked {
+        (
+            if resp.hovered() {
+                COLOR_PRIMARY_HOVER
+            } else {
+                COLOR_PRIMARY
+            },
+            Stroke::new(1.0_f32, COLOR_PRIMARY_HOVER),
+        )
+    } else {
+        (
+            if resp.hovered() {
+                COLOR_ELEVATED
+            } else {
+                COLOR_INPUT
+            },
+            Stroke::new(
+                1.2_f32,
+                if resp.hovered() {
+                    COLOR_PRIMARY
+                } else {
+                    COLOR_BORDER_STRONG
+                },
+            ),
+        )
+    };
+
+    p.rect(cb_rect, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
+
+    if *checked {
+        let s = Stroke::new(1.9_f32, Color32::WHITE);
+        let p1 = Pos2::new(cb_rect.left() + 3.6, cb_rect.center().y + 0.5);
+        let p2 = Pos2::new(cb_rect.left() + 6.7, cb_rect.bottom() - 3.6);
+        let p3 = Pos2::new(cb_rect.right() - 3.2, cb_rect.top() + 3.6);
+        p.line_segment([p1, p2], s);
+        p.line_segment([p2, p3], s);
+    }
+
+    p.galley(
+        Pos2::new(cb_rect.right() + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        COLOR_TEXT,
+    );
+
+    clicked
+}
+
+fn handle_frameless_resize(ctx: &egui::Context, rect: Rect) {
+    let margin = 6.0;
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+
+    let left = pos.x <= rect.left() + margin;
+    let right = pos.x >= rect.right() - margin;
+    let top = pos.y <= rect.top() + margin;
+    let bottom = pos.y >= rect.bottom() - margin;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+fn draw_hairline(ui: &mut egui::Ui, color: Color32) {
+    draw_hairline_width(ui, ui.available_width(), color);
+}
+
+fn draw_hairline_width(ui: &mut egui::Ui, width: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, color);
+}
+
+fn window_control_btn(ui: &mut egui::Ui, symbol: &str, is_close: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        let fill = if is_close {
+            COLOR_DANGER
+        } else {
+            COLOR_ELEVATED
+        };
+        p.rect_filled(rect, CornerRadius::same(3), fill);
+    }
+    let fg = if resp.hovered() && is_close {
+        Color32::WHITE
+    } else if resp.hovered() {
+        COLOR_TEXT
+    } else {
+        COLOR_MUTED
+    };
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        symbol,
+        FontId::proportional(15.0),
+        fg,
+    );
+    resp
+}
+
+fn header_action_btn(ui: &mut egui::Ui, label: &str, alert: bool) -> egui::Response {
+    let color = if alert { COLOR_DANGER } else { COLOR_LABEL };
     ui.add(
-        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-            .fill(COLOR_PRIMARY)
-            .corner_radius(CornerRadius::same(16))
+        egui::Button::new(RichText::new(label).size(12.0).color(color))
+            .fill(COLOR_SURFACE)
+            .stroke(Stroke::new(1.0_f32, COLOR_BORDER))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(56.0, 26.0)),
+    )
+}
+
+fn renderer_tab(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+    let p = ui.painter();
+
+    if selected {
+        let fill_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 3.0, rect.top() + 5.0),
+            Pos2::new(rect.right() - 3.0, rect.bottom() - 2.0),
+        );
+        p.rect_filled(fill_rect, CornerRadius::same(4), COLOR_ELEVATED);
+        let underline = Rect::from_min_max(
+            Pos2::new(rect.left() + 8.0, rect.bottom() - 2.0),
+            Pos2::new(rect.right() - 8.0, rect.bottom()),
+        );
+        p.rect_filled(underline, CornerRadius::same(1), COLOR_PRIMARY);
+    } else if resp.hovered() {
+        let fill_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 3.0, rect.top() + 5.0),
+            Pos2::new(rect.right() - 3.0, rect.bottom() - 2.0),
+        );
+        p.rect_filled(fill_rect, CornerRadius::same(4), COLOR_SURFACE);
+    }
+
+    let text_color = if selected {
+        COLOR_TEXT
+    } else if resp.hovered() {
+        COLOR_LABEL
+    } else {
+        COLOR_MUTED
+    };
+
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        text_color,
+    );
+
+    resp
+}
+
+fn toggle_chip(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> bool {
+    toggle_chip_with_tooltip(ui, checked, label, "")
+}
+
+fn toggle_chip_with_tooltip(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    tooltip: &str,
+) -> bool {
+    let font = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, COLOR_TEXT);
+    let pad_x = 8.0;
+    let box_sz = 14.0;
+    let gap = 6.0;
+    let total_w = pad_x * 2.0 + box_sz + gap + galley.size().x;
+    let total_h = 28.0;
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    let clicked = resp.clicked();
+    if clicked {
+        *checked = !*checked;
+    }
+
+    let p = ui.painter();
+    let chip_fill = if *checked {
+        COLOR_ELEVATED
+    } else if resp.hovered() {
+        COLOR_CARD
+    } else {
+        COLOR_SURFACE
+    };
+    let chip_border = if *checked {
+        Stroke::new(1.0_f32, Color32::from_rgb(0x46, 0x5D, 0x7D))
+    } else if resp.hovered() {
+        Stroke::new(1.0_f32, COLOR_BORDER_STRONG)
+    } else {
+        Stroke::new(1.0_f32, COLOR_BORDER)
+    };
+    p.rect(
+        rect,
+        CornerRadius::same(4),
+        chip_fill,
+        chip_border,
+        StrokeKind::Inside,
+    );
+
+    let cb_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + pad_x + box_sz * 0.5, rect.center().y),
+        Vec2::splat(box_sz),
+    );
+    let (cb_fill, cb_stroke) = if *checked {
+        (
+            if resp.hovered() {
+                COLOR_PRIMARY_HOVER
+            } else {
+                COLOR_PRIMARY
+            },
+            Stroke::new(1.0_f32, COLOR_PRIMARY_HOVER),
+        )
+    } else {
+        (
+            COLOR_INPUT,
+            Stroke::new(
+                1.1_f32,
+                if resp.hovered() {
+                    COLOR_PRIMARY
+                } else {
+                    COLOR_BORDER_STRONG
+                },
+            ),
+        )
+    };
+    p.rect(
+        cb_rect,
+        CornerRadius::same(2),
+        cb_fill,
+        cb_stroke,
+        StrokeKind::Inside,
+    );
+    if *checked {
+        let s = Stroke::new(1.8_f32, Color32::WHITE);
+        let p1 = Pos2::new(cb_rect.left() + 3.2, cb_rect.center().y + 0.4);
+        let p2 = Pos2::new(cb_rect.left() + 6.0, cb_rect.bottom() - 3.2);
+        let p3 = Pos2::new(cb_rect.right() - 2.8, cb_rect.top() + 3.2);
+        p.line_segment([p1, p2], s);
+        p.line_segment([p2, p3], s);
+    }
+
+    p.galley(
+        Pos2::new(cb_rect.right() + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        COLOR_TEXT,
+    );
+
+    if !tooltip.is_empty() {
+        resp.on_hover_text(tooltip);
+    }
+    clicked
+}
+
+fn connection_status_row(
+    ui: &mut egui::Ui,
+    check: &ConnectionCheck,
+    row_w: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
+    let p = ui.painter();
+
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(3), COLOR_CARD);
+    }
+
+    let (accent, badge_bg) = if check.connected {
+        (COLOR_SUCCESS, COLOR_SUCCESS_SOFT)
+    } else {
+        (COLOR_DANGER, COLOR_DANGER_SOFT)
+    };
+
+    let cb_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    p.rect(
+        cb_rect,
+        CornerRadius::same(2),
+        if check.connected { accent } else { badge_bg },
+        Stroke::new(1.1_f32, accent),
+        StrokeKind::Inside,
+    );
+
+    if check.connected {
+        let s = Stroke::new(1.9_f32, Color32::from_rgb(0x09, 0x10, 0x14));
+        let p1 = Pos2::new(cb_rect.left() + 3.4, cb_rect.center().y + 0.4);
+        let p2 = Pos2::new(cb_rect.left() + 6.5, cb_rect.bottom() - 3.6);
+        let p3 = Pos2::new(cb_rect.right() - 3.2, cb_rect.top() + 3.6);
+        p.line_segment([p1, p2], s);
+        p.line_segment([p2, p3], s);
+    } else {
+        let s = Stroke::new(1.7_f32, accent);
+        let pad = 4.2;
+        p.line_segment(
+            [
+                Pos2::new(cb_rect.left() + pad, cb_rect.top() + pad),
+                Pos2::new(cb_rect.right() - pad, cb_rect.bottom() - pad),
+            ],
+            s,
+        );
+        p.line_segment(
+            [
+                Pos2::new(cb_rect.right() - pad, cb_rect.top() + pad),
+                Pos2::new(cb_rect.left() + pad, cb_rect.bottom() - pad),
+            ],
+            s,
+        );
+    }
+
+    p.text(
+        Pos2::new(cb_rect.right() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        check.label,
+        FontId::proportional(12.5),
+        COLOR_TEXT,
+    );
+
+    let status_txt = if check.connected { "Connected" } else { "Not found" };
+    let status_galley = p.layout_no_wrap(status_txt.to_string(), FontId::proportional(11.5), accent);
+    let status_x = rect.right() - status_galley.size().x - 8.0;
+    p.galley(
+        Pos2::new(status_x, rect.center().y - status_galley.size().y * 0.5),
+        status_galley,
+        accent,
+    );
+
+    let detail_left = cb_rect.right() + 96.0;
+    let detail_max_w = (status_x - detail_left - 12.0).max(40.0);
+    let detail_rect = Rect::from_min_max(
+        Pos2::new(detail_left, rect.top()),
+        Pos2::new(detail_left + detail_max_w, rect.bottom()),
+    );
+    let detail_galley = p.layout_no_wrap(check.detail.clone(), FontId::monospace(11.0), COLOR_MUTED);
+    p.with_clip_rect(detail_rect).galley(
+        Pos2::new(detail_left, rect.center().y - detail_galley.size().y * 0.5),
+        detail_galley,
+        COLOR_MUTED,
+    );
+
+    resp.on_hover_text(format!(
+        "{} ({})\n{}\nClick to configure in Settings -> Environment",
+        check.label, check.env_var, check.detail
+    ))
+}
+
+fn slate_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).color(COLOR_TEXT))
+            .fill(COLOR_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, COLOR_BORDER_STRONG))
+            .corner_radius(CornerRadius::same(4))
             .min_size(size),
     )
 }
 
-fn configure_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = COLOR_BG;
-    visuals.panel_fill = COLOR_BG;
-    visuals.extreme_bg_color = COLOR_INPUT;
-    visuals.selection.bg_fill = COLOR_PRIMARY;
-    visuals.widgets.inactive.bg_fill = COLOR_INPUT;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x45, 0x49, 0x54);
-    ctx.set_visuals(visuals);
+fn primary_button(ui: &mut egui::Ui, label: &str, size: Vec2) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).color(Color32::WHITE).strong())
+            .fill(COLOR_PRIMARY)
+            .stroke(Stroke::new(1.0_f32, COLOR_PRIMARY_HOVER))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(size),
+    )
+}
+
+fn subtle_mini_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.5).color(COLOR_MUTED))
+            .fill(Color32::TRANSPARENT)
+            .frame(false),
+    )
+}
+
+/// Loads crisp system sans-serif & monospace fonts when present, keeping egui's
+/// default fonts in the fallback chain for complete symbol coverage.
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let sans_candidates = [
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+    ];
+    for path in sans_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("ui_sans".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "ui_sans".to_owned());
+            break;
+        }
+    }
+
+    let mono_candidates = [
+        "/usr/share/fonts/adobe-source-code-pro/SourceCodePro-Regular.otf",
+        "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("ui_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "ui_mono".to_owned());
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn configure_modern_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(15.5));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(12.5));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(12.5));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
+    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(11.5));
+
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(11.0, 6.0);
+    style.spacing.interact_size = Vec2::new(40.0, 26.0);
+    style.spacing.combo_height = 240.0;
+
+    let mut v = egui::Visuals::dark();
+    v.window_fill = COLOR_SURFACE;
+    v.panel_fill = COLOR_BG;
+    v.extreme_bg_color = COLOR_INPUT;
+    v.faint_bg_color = COLOR_CARD;
+    v.window_stroke = Stroke::new(1.0_f32, COLOR_BORDER);
+    v.window_corner_radius = CornerRadius::same(5);
+
+    // High-contrast selection: crisp pure white text on muted steel blue
+    v.selection.bg_fill = COLOR_PRIMARY;
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+    // Harmonious desaturated graphite widget states
+    v.widgets.noninteractive.bg_fill = COLOR_SURFACE;
+    v.widgets.noninteractive.weak_bg_fill = COLOR_SURFACE;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, COLOR_BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+
+    v.widgets.inactive.bg_fill = COLOR_INPUT;
+    v.widgets.inactive.weak_bg_fill = COLOR_ELEVATED;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, COLOR_BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT);
+    v.widgets.inactive.corner_radius = CornerRadius::same(4);
+
+    v.widgets.hovered.bg_fill = COLOR_ELEVATED_HOVER;
+    v.widgets.hovered.weak_bg_fill = COLOR_ELEVATED_HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, COLOR_PRIMARY);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.hovered.corner_radius = CornerRadius::same(4);
+
+    v.widgets.active.bg_fill = COLOR_PRIMARY;
+    v.widgets.active.weak_bg_fill = COLOR_PRIMARY;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, COLOR_PRIMARY_HOVER);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.active.corner_radius = CornerRadius::same(4);
+
+    v.widgets.open.bg_fill = COLOR_ELEVATED;
+    v.widgets.open.weak_bg_fill = COLOR_ELEVATED;
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, COLOR_PRIMARY);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.open.corner_radius = CornerRadius::same(4);
+
+    style.visuals = v;
+    ctx.set_style(style);
 }
 
 fn load_app_icon() -> Option<egui::IconData> {
@@ -1460,11 +2600,21 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let icon = load_app_icon()?;
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    Some(ctx.load_texture("tx_brand_logo", color_image, egui::TextureOptions::LINEAR))
+}
+
 pub fn run_gui() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TX Converter v2.0.0")
-        .with_inner_size([680.0, 560.0])
-        .with_min_inner_size([520.0, 420.0])
+        .with_decorations(false)
+        .with_inner_size([660.0, 740.0])
+        .with_min_inner_size([540.0, 580.0])
         .with_drag_and_drop(true);
 
     if let Some(icon) = load_app_icon() {
@@ -1481,4 +2631,16 @@ pub fn run_gui() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(TxConverterApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_icon_decodes_cleanly() {
+        let icon = load_app_icon().expect("icon.ico must decode");
+        assert!(icon.width >= 64 && icon.height >= 64);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+    }
 }

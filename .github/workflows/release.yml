@@ -1,0 +1,126 @@
+name: Release Builds
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-rocky9:
+    name: Linux (Rocky 9 / RHEL / Fedora)
+    runs-on: ubuntu-latest
+    container:
+      image: rockylinux:9
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y --allowerasing gcc gcc-c++ rpm-build tar gzip git curl binutils
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary & Rocky 9 packages (.tar.gz + .rpm)
+        run: |
+          cargo build --release --locked
+          DISTRO_TAG=rocky9 bash scripts/build-tarball.sh
+          bash scripts/build-rpm.sh
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-rocky9-packages
+          path: dist/*
+
+  build-linux-ubuntu:
+    name: Linux (Ubuntu / Debian / AppImage)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary & packages (.deb + .AppImage)
+        run: |
+          cargo build --release --locked
+          bash scripts/build-deb.sh
+          curl -fSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL=/tmp/appimagetool bash scripts/build-appimage.sh
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-ubuntu-packages
+          path: dist/*
+
+  build-windows:
+    name: Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC environment (for rc.exe icon embedding)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build Windows .exe & portable .zip
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/build-windows.ps1
+          Get-ChildItem dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-packages
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - build-linux-rocky9
+      - build-linux-ubuntu
+      - build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "TX Converter ${{ github.ref_name }}"
+          generate_release_notes: true
+          files: release-assets/*

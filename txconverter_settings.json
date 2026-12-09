@@ -1,4 +1,5 @@
 {
+    "default_renderer": "renderman",
     "batch_size": 6,
     "use_compression": true,
     "tif_srgb": true,

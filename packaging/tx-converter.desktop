@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TX Converter
+GenericName=VFX Texture Converter
+Comment=Convert VFX textures for Arnold (.tx), RenderMan (.tex/.b2r via OpenImageIO), and Houdini Karma (.rat)
+Exec=/usr/bin/tx-converter
+Icon=tx-converter
+Terminal=false
+Categories=Graphics;3DGraphics;Utility;
+Keywords=vfx;texture;arnold;renderman;houdini;karma;oiio;ocio;acescg;
+StartupWMClass=tx-converter

@@ -5,6 +5,7 @@ use crate::classifier::{
 use crate::ocio::{OcioInfo, resolve_ocio_info};
 use crate::renderman::{RenderManInstall, detect_renderman};
 use crate::settings::{RenderManBackend, UserSettings};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
@@ -16,22 +17,124 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TargetFormat {
-    #[default]
+    #[serde(rename = "arnold")]
     ArnoldTx,
+    #[default]
+    #[serde(rename = "renderman")]
     RenderManTex,
+    #[serde(rename = "houdini")]
     HoudiniRat,
 }
 
 impl TargetFormat {
+    pub const ALL: [Self; 3] = [Self::ArnoldTx, Self::RenderManTex, Self::HoudiniRat];
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::ArnoldTx => "Arnold (.tx)",
             Self::RenderManTex => "RenderMan (.tex)",
-            Self::HoudiniRat => "Houdini (.rat)",
+            Self::HoudiniRat => "Karma / Houdini (.rat)",
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionCheck {
+    pub label: &'static str,
+    pub env_var: String,
+    pub connected: bool,
+    pub detail: String,
+}
+
+/// Checks live connectivity to every renderer tool and OCIO configuration so the UI
+/// can display clear green/red status indicators immediately on startup.
+pub fn check_tool_connections(settings: &UserSettings) -> Vec<ConnectionCheck> {
+    let rman = detect_renderman_for_settings(settings);
+    let ocio = resolve_ocio_info(settings, &rman);
+
+    let arnold_found = settings
+        .resolve_env(&settings.env_var_names.arnold)
+        .and_then(|v| find_executable(&v))
+        .or_else(|| find_executable("maketx"));
+
+    let rm_tool = resolve_renderman_tool(settings);
+
+    let houdini_found = settings
+        .resolve_env(&settings.env_var_names.imaketx)
+        .and_then(|v| find_executable(&v))
+        .or_else(|| {
+            settings
+                .resolve_env(&settings.env_var_names.hfs)
+                .and_then(|hfs| find_in_root_bin(Path::new(&hfs), "imaketx"))
+        })
+        .or_else(|| find_executable("imaketx"));
+
+    vec![
+        ConnectionCheck {
+            label: "Arnold",
+            env_var: settings.env_var_names.arnold.clone(),
+            connected: arnold_found.is_some(),
+            detail: arnold_found
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("maketx not found ({} not set)", settings.env_var_names.arnold)),
+        },
+        ConnectionCheck {
+            label: "RenderMan",
+            env_var: settings.env_var_names.renderman.clone(),
+            connected: rm_tool.is_some(),
+            detail: rm_tool
+                .map(|r| format!("{} ({})", r.binary.display(), r.kind.label()))
+                .unwrap_or_else(|| {
+                    format!(
+                        "No OIIO or txmake found ({} not set)",
+                        settings.env_var_names.renderman
+                    )
+                }),
+        },
+        ConnectionCheck {
+            label: "RMANTREE",
+            env_var: settings.env_var_names.renderman.clone(),
+            connected: rman.rmantree.is_some(),
+            detail: rman
+                .rmantree
+                .as_ref()
+                .map(|p| format!("{} ({})", p.display(), rman.source))
+                .unwrap_or_else(|| format!("{} not set / not detected", settings.env_var_names.renderman)),
+        },
+        ConnectionCheck {
+            label: "Houdini",
+            env_var: settings.env_var_names.imaketx.clone(),
+            connected: houdini_found.is_some(),
+            detail: houdini_found
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    format!(
+                        "imaketx not found ({} / {} not set)",
+                        settings.env_var_names.imaketx, settings.env_var_names.hfs
+                    )
+                }),
+        },
+        ConnectionCheck {
+            label: "OCIO",
+            env_var: settings.env_var_names.ocio.clone(),
+            connected: ocio.is_loaded(),
+            detail: ocio
+                .path
+                .as_ref()
+                .map(|p| {
+                    format!(
+                        "{} ({}, ACES {} -> {})",
+                        p.display(),
+                        ocio.source,
+                        ocio.aces_version.as_str(),
+                        ocio.target_canonical_name()
+                    )
+                })
+                .unwrap_or_else(|| format!("{} not set (no OCIO config found)", settings.env_var_names.ocio)),
+        },
+    ]
 }
 
 #[derive(Debug, Clone)]

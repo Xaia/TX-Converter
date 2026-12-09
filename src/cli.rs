@@ -4,10 +4,8 @@ use crate::classifier::{
 };
 use crate::converter::{
     CancelToken, ConversionOptions, TargetFormat, WorkerEvent, build_conversion_plan,
-    detect_renderman_for_settings, resolve_arnold_maketx, resolve_houdini_imaketx,
-    resolve_renderman_tool, run_batch_conversion,
+    run_batch_conversion,
 };
-use crate::ocio::resolve_ocio_info;
 use crate::queue::{ItemState, QueueItem, refresh_queue};
 use crate::scene_parser::parse_scene;
 use crate::selftest::run_selftest;
@@ -67,9 +65,9 @@ pub struct CliArgs {
     #[arg(long, num_args = 1..)]
     pub scene: Vec<PathBuf>,
 
-    /// Target texture format.
-    #[arg(short, long, value_enum, default_value_t = CliTarget::Arnold)]
-    pub target: CliTarget,
+    /// Target texture format (defaults to `default_renderer` from settings).
+    #[arg(short, long, value_enum)]
+    pub target: Option<CliTarget>,
 
     /// RenderMan backend override (auto prefers latest OIIO, falling back to legacy txmake).
     #[arg(long, value_enum)]
@@ -144,56 +142,25 @@ impl CliArgs {
 
 pub fn format_env_status(settings: &UserSettings) -> String {
     let mut lines = Vec::new();
-    lines.push("── Environment & Tool Status ──".to_string());
-    for row in settings.env_status_rows() {
-        let icon = if row.value.is_some() { "[OK]" } else { "[--]" };
-        let val = row.value.as_deref().unwrap_or("<NOT SET>");
-        lines.push(format!("  {icon} {:10} -> {} = {}", row.role, row.var_name, val));
-    }
-
-    let rman = detect_renderman_for_settings(settings);
-    let ocio = resolve_ocio_info(settings, &rman);
-
-    if let Some(ref root) = rman.rmantree {
+    lines.push("— Environment & Connections —".to_string());
+    for check in crate::converter::check_tool_connections(settings) {
+        let mark = if check.connected { "[OK]" } else { "[--]" };
         lines.push(format!(
-            "  RenderMan dir:  {} ({})",
-            root.display(),
-            rman.source
+            "  {mark} {:10} -> {}",
+            check.label.to_ascii_uppercase(),
+            check.detail
         ));
     }
-    if let Some(ref cfg) = ocio.path {
-        lines.push(format!(
-            "  OCIO active:    {} ({}, ACES {}, -> {})",
-            cfg.display(),
-            ocio.source,
-            ocio.aces_version.as_str(),
-            ocio.target_canonical_name()
-        ));
-    } else {
-        lines.push("  OCIO active:    <NONE>".to_string());
-    }
-
     lines.push(format!(
-        "  Arnold maketx:  {}",
-        resolve_arnold_maketx(settings).display()
-    ));
-    match resolve_renderman_tool(settings) {
-        Some(rm) => lines.push(format!(
-            "  RenderMan tool: {} [{}]",
-            rm.binary.display(),
-            rm.kind.label()
-        )),
-        None => lines.push("  RenderMan tool: <NOT FOUND>".to_string()),
-    }
-    lines.push(format!(
-        "  Houdini tool:   {}",
-        resolve_houdini_imaketx(settings).display()
+        "  [--] {:10} -> {}",
+        "DEFAULT",
+        settings.default_renderer.label()
     ));
     lines.push(format!(
-        "  Settings file:  {}",
+        "  [--] {:10} -> {}",
+        "SETTINGS",
         UserSettings::settings_path().display()
     ));
-    lines.push("───────────────────────────────".to_string());
     lines.join("\n")
 }
 
@@ -292,7 +259,10 @@ pub fn run_cli(args: CliArgs) -> i32 {
     }
 
     let options = ConversionOptions {
-        target: args.target.into(),
+        target: args
+            .target
+            .map(TargetFormat::from)
+            .unwrap_or(settings.default_renderer),
         use_compression: settings.use_compression,
         add_suffix_selected: args.add_suffix,
         rename_to_acescg: args.rename_acescg,

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="TX Converter Logo" />
+</p>
+
 # TX Converter (v2.0.0 — Rust + OpenImageIO)
 
 Fast, multi-threaded VFX texture converter written in Rust (`egui`/`eframe` desktop GUI + headless CLI) for **Arnold (`.tx`)**, **RenderMan (`.tex` / `.b2r` via OpenImageIO with legacy `txmake` fallback)**, and **Houdini Karma (`.rat`)**.
@@ -28,6 +32,30 @@ Run tests:
 
 ```bash
 cargo test
+```
+
+### Packaging for Linux & Windows
+
+Build all available Linux packages into `dist/` (portable `.tar.gz`, `.rpm` for Rocky/RHEL/Fedora, `.deb` for Ubuntu/Debian, and `.AppImage` when `appimagetool` is present):
+
+```bash
+./scripts/build-linux-packages.sh
+```
+
+Or build individual formats:
+
+```bash
+./scripts/build-tarball.sh    # Universal glibc >= 2.34 tarball + install.sh
+./scripts/build-rpm.sh        # Rocky Linux / RHEL / AlmaLinux / Fedora (.rpm)
+./scripts/build-deb.sh        # Ubuntu / Debian / Pop!_OS (.deb)
+./scripts/build-appimage.sh   # Universal AppImage (requires appimagetool)
+# Arch Linux: cd packaging/arch && makepkg -si
+```
+
+On Windows (PowerShell + Rust MSVC toolchain):
+
+```powershell
+.\scripts\build-windows.ps1
 ```
 
 ## Usage
