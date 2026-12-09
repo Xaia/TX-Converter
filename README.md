@@ -1,62 +1,90 @@
-# TX Converter
- Converts textures to arnold tx renderman tex and karma rat.
- 
-Features:
- - Convert entire folders and subfolders
- - Multithreaded conversion
- - Simultaneous Multi texture conversion
- - Drag and drop
- - DWAA Compression
- - Adding Missing color space suffix to original and tx/tex
- - Adding color space Acescg to tx/tex to acescg
- - Renderman Bump Rough support
- - HDRI checkbox
- - Automatic color space detection
- - Acescg 1.3 and Acescg 1.0.3 support
- - Texture Color space preview
- - Custom settings
- - Custom patterns
- - Added an Icon
- - Added Houdini .RAT support
- - Added Custom ENV VARS
+<p align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="TX Converter Logo" />
+</p>
 
- How to compile:
- Pyside 6 is required
+# TX Converter (v2.0.0 — Rust + OpenImageIO)
 
-1. Install PyInstaller
+Fast, multi-threaded VFX texture converter written in Rust (`egui`/`eframe` desktop GUI + headless CLI) for **Arnold (`.tx`)**, **RenderMan (`.tex` / `.b2r` via OpenImageIO with legacy `txmake` fallback)**, and **Houdini Karma (`.rat`)**.
 
-First, make sure you have Python (and pip) installed on your Windows machine. Then, open a Command Prompt and install PyInstaller using pip:
+## Features
 
-```pip install pyinstaller```
+- **Clean Desktop UI + Headless CLI**: Minimal single-window queue UI with drag-and-drop (images, folders, or scene files), per-row color space overrides, incremental **Convert Updated** vs **Convert All**, real-time progress with immediate **Cancel** (kills active worker processes), and a collapsible Log drawer. All advanced options live cleanly inside **Settings** (`txconverter_settings.json`).
+- **RenderMan 27/28 OpenImageIO Parity (+ `txmake` Fallback)**:
+  - **Zero-config RenderMan discovery**: Automatically scans `/opt/pixar/RenderManProServer-*` (Linux), `C:\Program Files\Pixar\...` (Windows), and `/Applications/Pixar/...` (macOS) when `$RMANTREE` is unset, preferring newest 27+/28+ installs and bundled ACES OCIO configs.
+  - **Latest OIIO flags**: `--planarconfig separate`, `:prman_options=1`, `:opaque_detect=1:constant_color_detect=1:monochrome_detect=1`, independent `swrap`/`twrap`, RenderMan per-type mip filters (`catmull-rom` / `gaussian` / `box`), DWA compression level, and lossless `zip` protection for displacement maps.
+  - **Accurate OIIO Bump Roughness (`.b2r`)**: Uses `-obump` with `:slopefilter=centraldiff`, 2× height slope scaling, and RenderMan-matched polarity (`bumpinverts`/`bumpinvertt`) — plus `--bumpslopes` for `maketx` and `-bumprough` for legacy `txmake`.
+  - **Battle-tested workarounds**: `-i:now=1` when skipping `--colorconvert` (prevents OIIO 2.4.12 / R27.3 divide-by-zero crash on large HDR env maps) and automatic retry with absolute OCIO `search_path` for RenderMan 28 beta Linux LUT resolution.
+  - **Atomic scratch-dir writes & verification**: Converts into a short per-user scratch folder (avoiding partial/corrupt textures and Windows 260-char path limits), verifies output readability/mipmaps via `oiiotool --info -v`, and atomically moves into place.
+- **Real `config.ocio` Parser**: Reads `roles:`, `ColorSpace` names, `aliases`, `isdata: true`, and optional `rman_color_config_<NAME>.json` files — works across ACES 1.2, 1.3, 2.0, and custom studio OCIO configs.
+- **Smart Classification & UDIM-Aware Naming**: Splits `camelCase`, ignores 4-digit UDIM tiles during classification, classifies by the final map-type token (`MetalDoor_BaseColor.1001.png` -> sRGB color), supports `.exr`, `.hdr`, `.png`, `.tif`, `.tga`, `.psd`, `.webp`, `.dpx`, etc., and inserts suffixes before UDIM tiles (`skin_acescg.1001.tex`).
+- **Parse Scene (No DCC Needed)**: Scans `.ma`, `.usda`/text `.usd`, `.rib`, `.mtlx`, `.hip`/`.hipnc`/`.hiplc`, and `.katana` for texture paths, resolving `$HIP`/`$JOB`/`sourceimages` and expanding `<UDIM>` / `_MAPID_` / `<UVTILE>` tiles.
+- **Built-in Self-Test (`--selftest`)**: End-to-end verification against your installed OIIO / RenderMan / Arnold tools.
 
-2. Generate the Executable
+## Building
 
-Navigate to the directory containing your script in the Command Prompt:
+Requires the [Rust toolchain](https://rustup.rs/).
 
-```cd path\to\the\main.py```
+```bash
+cargo build --release
+```
 
-Then, run PyInstaller with the following command:
+Run tests:
 
-```pyinstaller --onefile --noconsole main.py```
+```bash
+cargo test
+```
 
+### Packaging for Linux & Windows
 
-Env Vars
+Build all available Linux packages into `dist/` (portable `.tar.gz`, `.rpm` for Rocky/RHEL/Fedora, `.deb` for Ubuntu/Debian, and `.AppImage` when `appimagetool` is present):
 
- set RMANTREE = path/to/RenderManForMaya-26.3/
- 
- set MAKETX_PATH = path/to/arnold/maketx.exe 
- 
- set OCIO = path/to/config.ocio
+```bash
+./scripts/build-linux-packages.sh
+```
 
- set IMAKETEX = path/to/houdini/imaketx.exe
+Or build individual formats:
 
- set HFS = path/to/houdini/
- <img width="694" height="692" alt="tx_icon2" src="https://github.com/user-attachments/assets/370c8642-d639-471e-b780-dfa9697952fa" />
+```bash
+./scripts/build-tarball.sh    # Universal glibc >= 2.34 tarball + install.sh
+./scripts/build-rpm.sh        # Rocky Linux / RHEL / AlmaLinux / Fedora (.rpm)
+./scripts/build-deb.sh        # Ubuntu / Debian / Pop!_OS (.deb)
+./scripts/build-appimage.sh   # Universal AppImage (requires appimagetool)
+# Arch Linux: cd packaging/arch && makepkg -si
+```
 
+On Windows (PowerShell + Rust MSVC toolchain):
 
-<img width="869" height="1407" alt="image" src="https://github.com/user-attachments/assets/996492d7-6d64-4301-82e1-66f2d5655e1a" />
+```powershell
+.\scripts\build-windows.ps1
+```
 
+## Usage
 
+### Desktop GUI
 
+```bash
+tx-converter
+```
 
+### CLI Mode
 
+```bash
+# Check environment, detected RenderMan install, OCIO config, and tools
+tx-converter --env-status
+
+# Run workstation end-to-end self-test
+tx-converter --selftest
+
+# Dry-run preview for a folder or scene file
+tx-converter -i /path/to/textures -t renderman --bumprough --dry-run
+tx-converter --scene /path/to/lookdev.usda -t renderman --dry-run
+
+# Incremental convert (skip already up-to-date outputs)
+tx-converter -i /path/to/textures -t renderman --only-updated --bumprough -j 8
+
+# Explicit RenderMan backend: auto | oiiotool | maketx | txmake
+tx-converter -i /path/to/textures -t renderman --renderman-backend oiiotool
+
+# Custom output directory
+tx-converter -i /path/to/textures -t arnold -o /path/to/tx_cache
+```
