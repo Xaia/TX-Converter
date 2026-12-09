@@ -20,6 +20,8 @@ Fast, multi-threaded VFX texture converter written in Rust (`egui`/`eframe` desk
 - **Parse Scene (No DCC Needed)**: Scans `.ma`, `.usda`/text `.usd`, `.rib`, `.mtlx`, `.hip`/`.hipnc`/`.hiplc`, and `.katana` for texture paths, resolving `$HIP`/`$JOB`/`sourceimages` and expanding `<UDIM>` / `_MAPID_` / `<UVTILE>` tiles.
 - **Built-in Self-Test (`--selftest`)**: End-to-end verification against your installed OIIO / RenderMan / Arnold tools.
 
+<img width="1311" height="1481" alt="image" src="https://github.com/user-attachments/assets/e0c229c2-2b73-4da6-b0e9-84695d43526d" />
+
 ## Building
 
 Requires the [Rust toolchain](https://rustup.rs/).
