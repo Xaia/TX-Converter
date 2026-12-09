@@ -1,14 +1,20 @@
 use crate::classifier::{
-    BitDepth, ClassifiedTexture, ColorSpace, SKIP_EXTENSIONS, choose_bit_depth,
-    ends_with_cs_suffix, strip_trailing_cs_suffix,
+    BitDepth, ClassifiedTexture, ColorSpace, SKIP_EXTENSIONS, apply_suffix_udim_safe,
+    choose_bit_depth, ends_with_cs_suffix, strip_trailing_cs_suffix,
 };
-use crate::ocio::{detect_aces_version, houdini_ocio_conversion_pair, ocio_conversion_pair};
+use crate::ocio::{OcioInfo, resolve_ocio_info};
+use crate::renderman::{RenderManInstall, detect_renderman};
 use crate::settings::{RenderManBackend, UserSettings};
 use std::collections::VecDeque;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TargetFormat {
@@ -22,7 +28,7 @@ impl TargetFormat {
     pub fn label(&self) -> &'static str {
         match self {
             Self::ArnoldTx => "Arnold (.tx)",
-            Self::RenderManTex => "RenderMan (.tex / OIIO)",
+            Self::RenderManTex => "RenderMan (.tex)",
             Self::HoudiniRat => "Houdini (.rat)",
         }
     }
@@ -74,12 +80,15 @@ impl ResolvedRenderManKind {
 pub struct ResolvedRenderManTool {
     pub kind: ResolvedRenderManKind,
     pub binary: PathBuf,
+    pub install: RenderManInstall,
 }
 
 #[derive(Debug, Clone)]
 pub struct ConversionPlan {
     pub program: PathBuf,
     pub args: Vec<String>,
+    pub input_arg_index: usize,
+    pub output_arg_index: usize,
     pub output_file: PathBuf,
     pub backend_label: String,
     pub env_overrides: Vec<(String, String)>,
@@ -96,6 +105,104 @@ impl ConversionPlan {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TextureInfo {
+    pub resolution: Option<String>,
+    pub channels: Option<usize>,
+    pub datatype: Option<String>,
+    pub format: Option<String>,
+    pub mip_levels: Option<usize>,
+    pub tile: Option<String>,
+    pub wrapmodes: Option<String>,
+}
+
+impl TextureInfo {
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref res) = self.resolution {
+            parts.push(res.clone());
+        }
+        if let Some(ch) = self.channels {
+            parts.push(format!("{ch}ch"));
+        }
+        if let Some(ref dt) = self.datatype {
+            parts.push(dt.clone());
+        }
+        if let Some(mips) = self.mip_levels {
+            parts.push(format!("{mips} mips"));
+        }
+        if let Some(ref tile) = self.tile {
+            parts.push(format!("tile {tile}"));
+        }
+        if parts.is_empty() {
+            "Verified".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+/// Cancellation handle that also terminates active child conversion processes immediately.
+#[derive(Debug, Default)]
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    active_pids: Mutex<Vec<u32>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(pids) = self.active_pids.lock() {
+            for &pid in pids.iter() {
+                kill_pid(pid);
+            }
+        }
+    }
+
+    fn register_pid(&self, pid: u32) {
+        if let Ok(mut pids) = self.active_pids.lock() {
+            pids.push(pid);
+        }
+        if self.is_cancelled() {
+            kill_pid(pid);
+        }
+    }
+
+    fn unregister_pid(&self, pid: u32) {
+        if let Ok(mut pids) = self.active_pids.lock()
+            && let Some(pos) = pids.iter().position(|&p| p == pid)
+        {
+            pids.swap_remove(pos);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn quote_if_needed(s: &str) -> String {
     if s.contains(' ') || s.contains('\t') {
         format!("\"{s}\"")
@@ -104,8 +211,8 @@ fn quote_if_needed(s: &str) -> String {
     }
 }
 
-fn find_in_root_bin(root: &str, name: &str) -> Option<PathBuf> {
-    let bin_dir = Path::new(root).join("bin");
+fn find_in_root_bin(root: &Path, name: &str) -> Option<PathBuf> {
+    let bin_dir = root.join("bin");
     #[cfg(windows)]
     let candidates = [format!("{name}.exe"), name.to_string()];
     #[cfg(not(windows))]
@@ -139,18 +246,22 @@ fn find_executable(candidate: &str) -> Option<PathBuf> {
     which::which(trimmed).ok()
 }
 
+pub fn detect_renderman_for_settings(settings: &UserSettings) -> RenderManInstall {
+    let configured = settings.resolve_env(&settings.env_var_names.renderman);
+    detect_renderman(configured.as_deref())
+}
+
 pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderManTool> {
-    let rmantree = settings.resolve_env(&settings.env_var_names.renderman);
+    let install = detect_renderman_for_settings(settings);
     let oiiotool_env = settings.resolve_env(&settings.env_var_names.oiiotool);
     let maketx_env = settings.resolve_env(&settings.env_var_names.arnold);
 
     let try_oiiotool = || -> Option<ResolvedRenderManTool> {
-        if let Some(ref root) = rmantree
-            && let Some(p) = find_in_root_bin(root, "rmanoiiotool")
-        {
+        if let Some(ref p) = install.oiiotool {
             return Some(ResolvedRenderManTool {
                 kind: ResolvedRenderManKind::OiioTool,
-                binary: p,
+                binary: p.clone(),
+                install: install.clone(),
             });
         }
         if let Some(ref p) = oiiotool_env
@@ -159,6 +270,7 @@ pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderM
             return Some(ResolvedRenderManTool {
                 kind: ResolvedRenderManKind::OiioTool,
                 binary: found,
+                install: install.clone(),
             });
         }
         for name in ["rmanoiiotool", "oiiotool"] {
@@ -166,6 +278,7 @@ pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderM
                 return Some(ResolvedRenderManTool {
                     kind: ResolvedRenderManKind::OiioTool,
                     binary: found,
+                    install: install.clone(),
                 });
             }
         }
@@ -173,12 +286,11 @@ pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderM
     };
 
     let try_maketx = || -> Option<ResolvedRenderManTool> {
-        if let Some(ref root) = rmantree
-            && let Some(p) = find_in_root_bin(root, "rmanmaketx")
-        {
+        if let Some(ref p) = install.maketx {
             return Some(ResolvedRenderManTool {
                 kind: ResolvedRenderManKind::OiioMakeTx,
-                binary: p,
+                binary: p.clone(),
+                install: install.clone(),
             });
         }
         if let Some(ref p) = maketx_env
@@ -187,6 +299,7 @@ pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderM
             return Some(ResolvedRenderManTool {
                 kind: ResolvedRenderManKind::OiioMakeTx,
                 binary: found,
+                install: install.clone(),
             });
         }
         for name in ["rmanmaketx", "maketx"] {
@@ -194,6 +307,7 @@ pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderM
                 return Some(ResolvedRenderManTool {
                     kind: ResolvedRenderManKind::OiioMakeTx,
                     binary: found,
+                    install: install.clone(),
                 });
             }
         }
@@ -201,17 +315,17 @@ pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderM
     };
 
     let try_txmake = || -> Option<ResolvedRenderManTool> {
-        if let Some(ref root) = rmantree
-            && let Some(p) = find_in_root_bin(root, "txmake")
-        {
+        if let Some(ref p) = install.txmake {
             return Some(ResolvedRenderManTool {
                 kind: ResolvedRenderManKind::LegacyTxMake,
-                binary: p,
+                binary: p.clone(),
+                install: install.clone(),
             });
         }
         find_executable("txmake").map(|p| ResolvedRenderManTool {
             kind: ResolvedRenderManKind::LegacyTxMake,
             binary: p,
+            install: install.clone(),
         })
     };
 
@@ -221,6 +335,19 @@ pub fn resolve_renderman_tool(settings: &UserSettings) -> Option<ResolvedRenderM
         RenderManBackend::OiioMakeTx => try_maketx(),
         RenderManBackend::LegacyTxMake => try_txmake(),
     }
+}
+
+pub fn resolve_verify_oiiotool(settings: &UserSettings) -> Option<PathBuf> {
+    let install = detect_renderman_for_settings(settings);
+    if let Some(p) = install.oiiotool {
+        return Some(p);
+    }
+    if let Some(env_val) = settings.resolve_env(&settings.env_var_names.oiiotool)
+        && let Some(found) = find_executable(&env_val)
+    {
+        return Some(found);
+    }
+    find_executable("rmanoiiotool").or_else(|| find_executable("oiiotool"))
 }
 
 pub fn resolve_arnold_maketx(settings: &UserSettings) -> PathBuf {
@@ -241,7 +368,7 @@ pub fn resolve_houdini_imaketx(settings: &UserSettings) -> PathBuf {
         return PathBuf::from(val);
     }
     if let Some(hfs) = settings.resolve_env(&settings.env_var_names.hfs)
-        && let Some(found) = find_in_root_bin(&hfs, "imaketx")
+        && let Some(found) = find_in_root_bin(Path::new(&hfs), "imaketx")
     {
         return found;
     }
@@ -267,6 +394,73 @@ fn effective_renderman_compression(
     Some(codec)
 }
 
+fn format_oiiotool_compression(codec: &str, dwa_level: f32) -> String {
+    if (codec == "dwaa" || codec == "dwab") && dwa_level > 0.0 {
+        format!("{codec}:{dwa_level}")
+    } else {
+        codec.to_string()
+    }
+}
+
+/// Computes the deterministic output file path for a texture (UDIM-safe + supports custom `output_dir`).
+pub fn compute_output_path(
+    tex: &ClassifiedTexture,
+    options: &ConversionOptions,
+    settings: &UserSettings,
+) -> PathBuf {
+    let out_folder = settings
+        .custom_output_dir()
+        .unwrap_or_else(|| tex.path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+    let raw_stem = tex
+        .path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("texture");
+
+    let out_base = if options.rename_to_acescg {
+        let stripped = strip_trailing_cs_suffix(raw_stem);
+        apply_suffix_udim_safe(&stripped, "_acescg")
+    } else if options.add_suffix_selected && !ends_with_cs_suffix(raw_stem) {
+        apply_suffix_udim_safe(raw_stem, &format!("_{}", tex.color_space.as_str()))
+    } else {
+        raw_stem.to_string()
+    };
+
+    match options.target {
+        TargetFormat::ArnoldTx => out_folder.join(format!("{out_base}.tx")),
+        TargetFormat::HoudiniRat => out_folder.join(format!("{out_base}.rat")),
+        TargetFormat::RenderManTex => {
+            let is_bumprough = options.use_renderman_bumprough
+                && (tex.special_maps.is_bump || tex.special_maps.is_normal);
+            if is_bumprough {
+                out_folder.join(format!("{out_base}.b2r"))
+            } else if settings.renderman.keep_source_extension && !tex.extension.is_empty() {
+                out_folder.join(format!("{out_base}.{}.tex", tex.extension))
+            } else {
+                out_folder.join(format!("{out_base}.tex"))
+            }
+        }
+    }
+}
+
+fn default_renderman_filter(
+    settings: &UserSettings,
+    is_bumprough: bool,
+    is_env: bool,
+) -> String {
+    let custom = settings.renderman.filter.trim();
+    if !custom.is_empty() {
+        return custom.to_string();
+    }
+    if is_bumprough {
+        "box".to_string()
+    } else if is_env {
+        "gaussian".to_string()
+    } else {
+        "catmull-rom".to_string()
+    }
+}
+
 pub fn build_conversion_plan(
     tex: &ClassifiedTexture,
     options: &ConversionOptions,
@@ -279,22 +473,7 @@ pub fn build_conversion_plan(
         ));
     }
 
-    let out_folder = tex.path.parent().unwrap_or_else(|| Path::new("."));
-    let raw_stem = tex
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("Invalid UTF-8 filename: {}", tex.path.display()))?;
-
-    let (base_name, suffix) = if options.rename_to_acescg {
-        (strip_trailing_cs_suffix(raw_stem).to_string(), "_acescg".to_string())
-    } else if options.add_suffix_selected && !ends_with_cs_suffix(raw_stem) {
-        (raw_stem.to_string(), format!("_{}", tex.color_space.as_str()))
-    } else {
-        (raw_stem.to_string(), String::new())
-    };
-
-    let out_base = format!("{base_name}{suffix}");
+    let output_file = compute_output_path(tex, options, settings);
     let bit_depth = choose_bit_depth(
         &tex.extension,
         tex.color_space,
@@ -302,45 +481,55 @@ pub fn build_conversion_plan(
         options.hdri_mode,
     );
 
-    let color_config = settings.resolve_env(&settings.env_var_names.ocio);
-    let aces_version = detect_aces_version(color_config.as_deref());
+    let rman_install = detect_renderman_for_settings(settings);
+    let ocio_info = resolve_ocio_info(settings, &rman_install);
     let input_str = tex.path.to_string_lossy().to_string();
+    let output_str = output_file.to_string_lossy().to_string();
 
     let mut env_overrides = Vec::new();
-    if let Some(ref ocio_val) = color_config {
-        env_overrides.push(("OCIO".to_string(), ocio_val.clone()));
+    if let Some(ref ocio_path) = ocio_info.path {
+        env_overrides.push(("OCIO".to_string(), ocio_path.to_string_lossy().to_string()));
+    }
+    if let Some(ref rm_root) = rman_install.rmantree {
+        env_overrides.push((
+            "RMANTREE".to_string(),
+            rm_root.to_string_lossy().to_string(),
+        ));
     }
 
     match options.target {
         TargetFormat::HoudiniRat => {
             let program = resolve_houdini_imaketx(settings);
-            let output_file = out_folder.join(format!("{out_base}.rat"));
             let mut args = vec![
                 "-v".to_string(),
                 "--format".to_string(),
                 "RAT".to_string(),
             ];
 
-            if let Some((src, dst)) = houdini_ocio_conversion_pair(tex.color_space, aces_version) {
-                if color_config.is_some() {
+            if let Some((src, dst)) = ocio_info.houdini_conversion_pair(tex.color_space) {
+                if ocio_info.is_loaded() {
                     args.extend([
                         "--colormanagement".to_string(),
                         "ocio".to_string(),
                         "--colorconvert".to_string(),
-                        src.to_string(),
-                        dst.to_string(),
+                        src,
+                        dst,
                     ]);
                 } else {
                     args.extend(["--colormanagement".to_string(), "builtin".to_string()]);
                 }
             }
 
+            let input_arg_index = args.len();
             args.push(input_str);
-            args.push(output_file.to_string_lossy().to_string());
+            let output_arg_index = args.len();
+            args.push(output_str);
 
             Ok(ConversionPlan {
                 program,
                 args,
+                input_arg_index,
+                output_arg_index,
                 output_file,
                 backend_label: "Houdini imaketx (.rat)".to_string(),
                 env_overrides,
@@ -358,120 +547,105 @@ pub fn build_conversion_plan(
 
             let is_bumprough = options.use_renderman_bumprough
                 && (tex.special_maps.is_bump || tex.special_maps.is_normal);
-            let output_file = if is_bumprough {
-                out_folder.join(format!("{out_base}.b2r"))
-            } else {
-                out_folder.join(format!("{out_base}.{}.tex", tex.extension))
-            };
-            let output_str = output_file.to_string_lossy().to_string();
+            let is_env = !is_bumprough
+                && (options.env_latlong || tex.special_maps.is_hdri)
+                && tex.color_space != ColorSpace::Raw;
             let comp = effective_renderman_compression(
                 settings,
                 options.use_compression,
                 tex.special_maps.is_displacement,
             );
-            let wrap = if settings.renderman.wrap_mode.trim().is_empty() {
-                "periodic"
-            } else {
-                settings.renderman.wrap_mode.trim()
-            };
 
             match resolved.kind {
-                ResolvedRenderManKind::OiioTool => {
-                    build_renderman_oiiotool_plan(
-                        resolved.binary,
-                        &input_str,
-                        &output_str,
-                        output_file,
-                        tex,
-                        bit_depth,
-                        comp,
-                        wrap,
-                        is_bumprough,
-                        options.env_latlong,
-                        color_config.as_deref(),
-                        aces_version,
-                        settings,
-                        env_overrides,
-                    )
-                }
-                ResolvedRenderManKind::OiioMakeTx => {
-                    build_renderman_maketx_plan(
-                        resolved.binary,
-                        &input_str,
-                        &output_str,
-                        output_file,
-                        tex,
-                        bit_depth,
-                        comp,
-                        wrap,
-                        is_bumprough,
-                        options.env_latlong,
-                        color_config.as_deref(),
-                        aces_version,
-                        settings,
-                        env_overrides,
-                    )
-                }
-                ResolvedRenderManKind::LegacyTxMake => {
-                    build_renderman_txmake_plan(
-                        resolved.binary,
-                        &input_str,
-                        &output_str,
-                        output_file,
-                        tex,
-                        bit_depth,
-                        comp,
-                        wrap,
-                        is_bumprough,
-                        options.env_latlong,
-                        color_config.as_deref(),
-                        aces_version,
-                        env_overrides,
-                    )
-                }
+                ResolvedRenderManKind::OiioTool => Ok(build_renderman_oiiotool_plan(
+                    resolved.binary,
+                    &input_str,
+                    &output_str,
+                    output_file,
+                    tex,
+                    bit_depth,
+                    comp,
+                    is_bumprough,
+                    is_env,
+                    &ocio_info,
+                    settings,
+                    env_overrides,
+                )),
+                ResolvedRenderManKind::OiioMakeTx => Ok(build_renderman_maketx_plan(
+                    resolved.binary,
+                    &input_str,
+                    &output_str,
+                    output_file,
+                    tex,
+                    bit_depth,
+                    comp,
+                    is_bumprough,
+                    is_env,
+                    &ocio_info,
+                    settings,
+                    env_overrides,
+                )),
+                ResolvedRenderManKind::LegacyTxMake => Ok(build_renderman_txmake_plan(
+                    resolved.binary,
+                    &input_str,
+                    &output_str,
+                    output_file,
+                    tex,
+                    bit_depth,
+                    comp,
+                    is_bumprough,
+                    is_env,
+                    &ocio_info,
+                    settings,
+                    env_overrides,
+                )),
             }
         }
 
         TargetFormat::ArnoldTx => {
             let program = resolve_arnold_maketx(settings);
-            let output_file = out_folder.join(format!("{out_base}.tx"));
-            let mut args = vec![
-                "-v".to_string(),
-                "-o".to_string(),
-                output_file.to_string_lossy().to_string(),
+            let mut args = vec!["-v".to_string(), "-o".to_string()];
+            let output_arg_index = args.len();
+            args.push(output_str);
+            args.extend([
                 "-u".to_string(),
                 "--format".to_string(),
                 "exr".to_string(),
                 "-d".to_string(),
                 bit_depth.oiio_str().to_string(),
-            ];
+            ]);
 
             if options.use_compression && !tex.special_maps.is_displacement {
                 args.extend(["--compression".to_string(), "dwaa".to_string()]);
             }
-            if options.env_latlong && tex.color_space != ColorSpace::Raw {
+            if (options.env_latlong || tex.special_maps.is_hdri)
+                && tex.color_space != ColorSpace::Raw
+            {
                 args.push("--envlatl".to_string());
             }
 
             args.push("--oiio".to_string());
 
-            if let Some(ref cfg) = color_config
-                && let Some((src, dst)) = ocio_conversion_pair(tex.color_space, aces_version)
+            if let Some(ref cfg) = ocio_info.path
+                && let Some((src, dst)) = ocio_info.conversion_pair(tex.color_space)
             {
                 args.extend([
                     "--colorconfig".to_string(),
-                    cfg.clone(),
+                    cfg.to_string_lossy().to_string(),
                     "--colorconvert".to_string(),
-                    src.to_string(),
-                    dst.to_string(),
+                    src,
+                    dst,
                 ]);
             }
 
+            let input_arg_index = args.len();
             args.push(input_str);
 
             Ok(ConversionPlan {
                 program,
                 args,
+                input_arg_index,
+                output_arg_index,
                 output_file,
                 backend_label: "Arnold maketx (.tx)".to_string(),
                 env_overrides,
@@ -489,86 +663,105 @@ fn build_renderman_oiiotool_plan(
     tex: &ClassifiedTexture,
     bit_depth: BitDepth,
     compression: Option<String>,
-    wrap: &str,
     is_bumprough: bool,
-    env_latlong: bool,
-    color_config: Option<&str>,
-    aces_version: crate::ocio::AcesVersion,
+    is_env: bool,
+    ocio_info: &OcioInfo,
     settings: &UserSettings,
     env_overrides: Vec<(String, String)>,
-) -> Result<ConversionPlan, String> {
-    let mut args = vec!["-v".to_string()];
-
+) -> ConversionPlan {
     let ocio_pair = if !is_bumprough {
-        color_config.and_then(|cfg| {
-            ocio_conversion_pair(tex.color_space, aces_version).map(|pair| (cfg, pair))
-        })
+        ocio_info.conversion_pair(tex.color_space)
     } else {
         None
     };
 
-    if let Some((cfg, _)) = ocio_pair {
-        args.extend(["--colorconfig".to_string(), cfg.to_string()]);
+    let mut args = Vec::new();
+    // Workaround verified on RenderMan 27.3 rmanoiiotool (OIIO 2.4.12):
+    // force immediate in-memory read (`-i:now=1`) when no color conversion runs
+    // to prevent an integer divide-by-zero crash (0xC0000094) on large HDR/env maps.
+    if ocio_pair.is_none() {
+        args.push("-i:now=1".to_string());
     }
 
+    let input_arg_index = args.len();
     args.push(input_str.to_string());
-
-    if let Some((_, (src, dst))) = ocio_pair {
-        args.extend([
-            "--colorconvert".to_string(),
-            src.to_string(),
-            dst.to_string(),
-        ]);
-    }
+    args.push("-v".to_string());
 
     let depth_str = if is_bumprough {
         "half"
     } else {
         bit_depth.oiio_str()
     };
-    args.extend(["-d".to_string(), depth_str.to_string()]);
+    args.extend([
+        "-d".to_string(),
+        depth_str.to_string(),
+        "--planarconfig".to_string(),
+        "separate".to_string(),
+    ]);
 
-    if let Some(comp) = compression {
-        args.extend(["--compression".to_string(), comp]);
+    if let Some((src, dst)) = ocio_pair {
+        args.extend(["--colorconvert".to_string(), src, dst]);
     }
 
-    let mut modifiers = vec![
-        "fileformatname=exr".to_string(),
-        "prman_options=1".to_string(),
-        format!("wrap={wrap}"),
-    ];
+    if let Some(comp) = compression {
+        args.extend([
+            "--compression".to_string(),
+            format_oiiotool_compression(&comp, settings.renderman.dwa_level),
+        ]);
+    }
+
+    let wrap_s = settings.renderman.effective_wrap_s();
+    let wrap_t = settings.renderman.effective_wrap_t();
+    let filter = default_renderman_filter(settings, is_bumprough, is_env);
+
+    let mut modifiers = Vec::new();
+    let op_prefix = if is_bumprough {
+        let is_normal = tex.special_maps.is_normal;
+        let bump_fmt = if is_normal { "normal" } else { "height" };
+        // OIIO normalizes the height slope kernel while legacy txmake did not -> 2x scale for height.
+        let scale = settings.renderman.bump_scale * if is_normal { 1.0 } else { 2.0 };
+        // OIIO's invert polarity is opposite to txmake -> XNOR with invert_u / invert_v.
+        let inv_s = i32::from(settings.renderman.bump_invert == settings.renderman.bump_invert_u);
+        let inv_t = i32::from(settings.renderman.bump_invert == settings.renderman.bump_invert_v);
+        modifiers.push(format!("bumpformat={bump_fmt}"));
+        modifiers.push(format!("bumpscale={scale}"));
+        modifiers.push(format!("bumpinverts={inv_s}"));
+        modifiers.push(format!("bumpinvertt={inv_t}"));
+        modifiers.push("slopefilter=centraldiff".to_string());
+        "-obump"
+    } else if is_env {
+        "-oenv"
+    } else {
+        "-otex"
+    };
+
+    modifiers.push("prman_options=1".to_string());
+    if settings.renderman.optimize_channels {
+        modifiers.push("opaque_detect=1".to_string());
+        modifiers.push("constant_color_detect=1".to_string());
+        modifiers.push("monochrome_detect=1".to_string());
+    }
+    modifiers.push("fileformatname=exr".to_string());
+    modifiers.push(format!("swrap={wrap_s}"));
+    modifiers.push(format!("twrap={wrap_t}"));
+    modifiers.push(format!("filter={filter}"));
     if settings.renderman.resize {
         modifiers.push("resize=1".to_string());
     }
-    let filter = settings.renderman.filter.trim();
-    if !filter.is_empty() {
-        modifiers.push(format!("filter={filter}"));
-    }
 
-    let out_op = if is_bumprough {
-        let bump_fmt = if tex.special_maps.is_normal {
-            "normal"
-        } else {
-            "height"
-        };
-        modifiers.push(format!("bumpformat={bump_fmt}"));
-        format!("-obump:{}", modifiers.join(":"))
-    } else if env_latlong && tex.color_space != ColorSpace::Raw {
-        format!("-oenv:{}", modifiers.join(":"))
-    } else {
-        format!("-otex:{}", modifiers.join(":"))
-    };
-
-    args.push(out_op);
+    args.push(format!("{op_prefix}:{}", modifiers.join(":")));
+    let output_arg_index = args.len();
     args.push(output_str.to_string());
 
-    Ok(ConversionPlan {
+    ConversionPlan {
         program: binary,
         args,
+        input_arg_index,
+        output_arg_index,
         output_file,
         backend_label: "RenderMan OIIO (oiiotool)".to_string(),
         env_overrides,
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -580,42 +773,56 @@ fn build_renderman_maketx_plan(
     tex: &ClassifiedTexture,
     bit_depth: BitDepth,
     compression: Option<String>,
-    wrap: &str,
     is_bumprough: bool,
-    env_latlong: bool,
-    color_config: Option<&str>,
-    aces_version: crate::ocio::AcesVersion,
+    is_env: bool,
+    ocio_info: &OcioInfo,
     settings: &UserSettings,
     env_overrides: Vec<(String, String)>,
-) -> Result<ConversionPlan, String> {
+) -> ConversionPlan {
     let depth_str = if is_bumprough {
         "half"
     } else {
         bit_depth.oiio_str()
     };
+    let wrap_s = settings.renderman.effective_wrap_s();
+    let wrap_t = settings.renderman.effective_wrap_t();
+    let filter = default_renderman_filter(settings, is_bumprough, is_env);
 
     let mut args = vec![
         "-v".to_string(),
         "-u".to_string(),
         "--prman".to_string(),
+        "--separate".to_string(),
         "--format".to_string(),
         "exr".to_string(),
         "-d".to_string(),
         depth_str.to_string(),
     ];
 
+    if settings.renderman.optimize_channels {
+        args.extend([
+            "--opaque-detect".to_string(),
+            "--constant-color-detect".to_string(),
+            "--monochrome-detect".to_string(),
+        ]);
+    }
     if let Some(comp) = compression {
-        args.extend(["--compression".to_string(), comp]);
+        args.extend([
+            "--compression".to_string(),
+            format_oiiotool_compression(&comp, settings.renderman.dwa_level),
+        ]);
     }
     if settings.renderman.resize {
         args.push("--resize".to_string());
     }
-    args.extend(["--wrap".to_string(), wrap.to_string()]);
-
-    let filter = settings.renderman.filter.trim();
-    if !filter.is_empty() {
-        args.extend(["--filter".to_string(), filter.to_string()]);
-    }
+    args.extend([
+        "--swrap".to_string(),
+        wrap_s.to_string(),
+        "--twrap".to_string(),
+        wrap_t.to_string(),
+        "--filter".to_string(),
+        filter,
+    ]);
 
     if is_bumprough {
         let bump_fmt = if tex.special_maps.is_normal {
@@ -629,31 +836,37 @@ fn build_renderman_maketx_plan(
             bump_fmt.to_string(),
         ]);
     } else {
-        if env_latlong && tex.color_space != ColorSpace::Raw {
+        if is_env {
             args.push("--envlatl".to_string());
         }
-        if let Some(cfg) = color_config
-            && let Some((src, dst)) = ocio_conversion_pair(tex.color_space, aces_version)
+        if let Some(ref cfg) = ocio_info.path
+            && let Some((src, dst)) = ocio_info.conversion_pair(tex.color_space)
         {
             args.extend([
                 "--colorconfig".to_string(),
-                cfg.to_string(),
+                cfg.to_string_lossy().to_string(),
                 "--colorconvert".to_string(),
-                src.to_string(),
-                dst.to_string(),
+                src,
+                dst,
             ]);
         }
     }
 
-    args.extend(["-o".to_string(), output_str.to_string(), input_str.to_string()]);
+    args.push("-o".to_string());
+    let output_arg_index = args.len();
+    args.push(output_str.to_string());
+    let input_arg_index = args.len();
+    args.push(input_str.to_string());
 
-    Ok(ConversionPlan {
+    ConversionPlan {
         program: binary,
         args,
+        input_arg_index,
+        output_arg_index,
         output_file,
         backend_label: "RenderMan OIIO (maketx)".to_string(),
         env_overrides,
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -665,84 +878,380 @@ fn build_renderman_txmake_plan(
     tex: &ClassifiedTexture,
     bit_depth: BitDepth,
     compression: Option<String>,
-    wrap: &str,
     is_bumprough: bool,
-    env_latlong: bool,
-    color_config: Option<&str>,
-    aces_version: crate::ocio::AcesVersion,
+    is_env: bool,
+    ocio_info: &OcioInfo,
+    settings: &UserSettings,
     env_overrides: Vec<(String, String)>,
-) -> Result<ConversionPlan, String> {
+) -> ConversionPlan {
+    let wrap_s = settings.renderman.effective_wrap_s();
+    let wrap_t = settings.renderman.effective_wrap_t();
+    let filter = default_renderman_filter(settings, is_bumprough, is_env);
+
     let mut args = vec!["-format".to_string(), "openexr".to_string()];
 
     if let Some(comp) = compression {
+        let is_dwa = comp == "dwaa" || comp == "dwab";
         args.extend(["-compression".to_string(), comp]);
+        if is_dwa && settings.renderman.dwa_level > 0.0 {
+            args.extend([
+                "-compressionlevel".to_string(),
+                format!("{}", settings.renderman.dwa_level),
+            ]);
+        }
     }
     match bit_depth {
         BitDepth::Half => args.push("-half".to_string()),
         BitDepth::Float => args.push("-float".to_string()),
-        BitDepth::Uint8 | BitDepth::Uint16 => {}
+        BitDepth::Uint8 => args.push("-byte".to_string()),
+        BitDepth::Uint16 => args.push("-short".to_string()),
     }
 
     args.extend([
         "-resize".to_string(),
-        "round-".to_string(),
-        "-mode".to_string(),
-        wrap.to_string(),
+        if settings.renderman.resize {
+            "round-".to_string()
+        } else {
+            "none".to_string()
+        },
+        "-smode".to_string(),
+        wrap_s.to_string(),
+        "-tmode".to_string(),
+        wrap_t.to_string(),
+        "-filter".to_string(),
+        filter,
+        "-mipfilter".to_string(),
+        "box".to_string(),
     ]);
 
-    if env_latlong && !is_bumprough && tex.color_space != ColorSpace::Raw {
+    if is_env {
         args.push("-envlatl".to_string());
     }
 
     if !is_bumprough
-        && color_config.is_some()
-        && let Some((src, dst)) = ocio_conversion_pair(tex.color_space, aces_version)
+        && let Some(ref cfg) = ocio_info.path
+        && let Some((src, dst)) = ocio_info.conversion_pair(tex.color_space)
     {
         args.extend([
+            "-ocioconfig".to_string(),
+            cfg.to_string_lossy().to_string(),
             "-ocioconvert".to_string(),
-            src.to_string(),
-            dst.to_string(),
+            src,
+            dst,
         ]);
     }
 
     if is_bumprough {
-        let is_normal_flag = if tex.special_maps.is_normal { "1" } else { "0" };
         args.extend([
             "-bumprough".to_string(),
-            "2".to_string(),
-            "0".to_string(),
-            is_normal_flag.to_string(),
-            "0".to_string(),
-            "0".to_string(),
-            "1".to_string(),
+            format!("{}", settings.renderman.bump_scale),
+            i32::from(settings.renderman.bump_invert).to_string(),
+            i32::from(tex.special_maps.is_normal).to_string(),
+            i32::from(settings.renderman.bump_invert_u).to_string(),
+            i32::from(settings.renderman.bump_invert_v).to_string(),
+            i32::from(settings.renderman.bump_refit).to_string(),
         ]);
     }
 
+    let input_arg_index = args.len();
     args.push(input_str.to_string());
+    let output_arg_index = args.len();
     args.push(output_str.to_string());
 
-    Ok(ConversionPlan {
+    ConversionPlan {
         program: binary,
         args,
+        input_arg_index,
+        output_arg_index,
         output_file,
         backend_label: "RenderMan Legacy (txmake)".to_string(),
         env_overrides,
-    })
+    }
+}
+
+fn scratch_work_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    let dir = {
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        base.join(format!("txc-{user}"))
+    };
+    #[cfg(not(unix))]
+    let dir = base.join("txc");
+
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create scratch folder: {e}"))?;
+    Ok(dir)
+}
+
+fn unique_tag() -> String {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}_{seq}", ts & 0xFFFF_FFFF)
+}
+
+/// Generates a temporary copy of `config.ocio` whose `search_path` entries are absolute
+/// (workaround for RenderMan 28 beta Linux `rmanoiiotool` resolving relative LUTs against
+/// the `config.ocio` file path instead of its parent folder).
+fn create_absolute_search_path_ocio(config_path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = config_path;
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        let base = config_path.parent()?;
+        let text = fs::read_to_string(config_path).ok()?;
+        let mut out_lines = Vec::new();
+        let mut patched = false;
+        let lines: Vec<&str> = text.lines().collect();
+        let mut i = 0;
+
+        while i < lines.len() {
+            let line = lines[i];
+            if let Some(rest) = line.strip_prefix("search_path:") {
+                let raw = rest.trim().trim_matches(['"', '\'']);
+                let mut entries: Vec<String> = Vec::new();
+                if raw.is_empty() {
+                    // YAML list form on subsequent indented `- entry` lines
+                    let mut j = i + 1;
+                    while j < lines.len() {
+                        let sub = lines[j].trim();
+                        if let Some(item) = sub.strip_prefix('-') {
+                            let val = item.trim().trim_matches(['"', '\'']);
+                            if !val.is_empty() {
+                                entries.push(val.to_string());
+                            }
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    i = j;
+                } else {
+                    for part in raw.split(':') {
+                        let val = part.trim();
+                        if !val.is_empty() {
+                            entries.push(val.to_string());
+                        }
+                    }
+                    i += 1;
+                }
+
+                if !entries.is_empty() {
+                    let abs_entries: Vec<String> = entries
+                        .into_iter()
+                        .map(|e| {
+                            if Path::new(&e).is_absolute() || e.contains('$') {
+                                e
+                            } else {
+                                base.join(e).to_string_lossy().to_string()
+                            }
+                        })
+                        .collect();
+                    out_lines.push(format!("search_path: {}", abs_entries.join(":")));
+                    patched = true;
+                    continue;
+                }
+            }
+            out_lines.push(line.to_string());
+            i += 1;
+        }
+
+        if !patched {
+            return None;
+        }
+        let scratch = scratch_work_dir().ok()?;
+        let out_dir = scratch.join(format!("ocio_{}", unique_tag()));
+        fs::create_dir_all(&out_dir).ok()?;
+        let out_path = out_dir.join("config.ocio");
+        fs::write(&out_path, out_lines.join("\n") + "\n").ok()?;
+        Some(out_path)
+    }
+}
+
+/// Inspects a written texture with `(rman)oiiotool --info -v` to verify readability and extract metadata.
+pub fn inspect_texture(
+    oiiotool: &Path,
+    tex_path: &Path,
+    env_overrides: &[(String, String)],
+) -> Result<TextureInfo, String> {
+    let mut cmd = Command::new(oiiotool);
+    cmd.args(["--info", "-v"]).arg(tex_path);
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run oiiotool --info: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Output could not be read back by OpenImageIO (exit {:?})",
+            output.status.code()
+        ));
+    }
+
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(parse_oiiotool_info(&text))
+}
+
+fn parse_oiiotool_info(text: &str) -> TextureInfo {
+    let mut info = TextureInfo::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if info.resolution.is_none()
+            && trimmed.contains(" channel")
+            && let Some((_, rhs)) = trimmed.split_once(':')
+        {
+            // e.g. "64 x 64, 3 channel, half openexr"
+            let parts: Vec<&str> = rhs.split(',').map(str::trim).collect();
+            if parts.len() >= 3 {
+                let res = parts[0].replace(' ', "");
+                if res.contains('x') {
+                    info.resolution = Some(res);
+                }
+                if let Some(ch_str) = parts[1].split_whitespace().next()
+                    && let Ok(ch) = ch_str.parse::<usize>()
+                {
+                    info.channels = Some(ch);
+                }
+                let mut fmt_iter = parts[2].split_whitespace();
+                if let Some(dt) = fmt_iter.next() {
+                    info.datatype = Some(dt.to_string());
+                }
+                if let Some(fmt) = fmt_iter.next() {
+                    info.format = Some(fmt.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("MIP-map levels:") {
+            let count = rest.split_whitespace().count();
+            if count > 0 {
+                info.mip_levels = Some(count);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("tile size:") {
+            info.tile = Some(rest.trim().replace(' ', ""));
+        } else if let Some(rest) = trimmed.strip_prefix("wrapmodes:") {
+            info.wrapmodes = Some(rest.trim().trim_matches('"').to_string());
+        }
+    }
+    info
+}
+
+fn run_process_cancellable(
+    program: &Path,
+    args: &[String],
+    env_overrides: &[(String, String)],
+    cancel: &CancelToken,
+) -> Result<(Option<i32>, String, String), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch '{}': {e}", program.display()))?;
+    let pid = child.id();
+    cancel.register_pid(pid);
+
+    let mut stdout_handle = child.stdout.take();
+    let mut stderr_handle = child.stderr.take();
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout_handle {
+            let _ = out.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut err) = stderr_handle {
+            let _ = err.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let status = child.wait();
+    cancel.unregister_pid(pid);
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+
+    let status = status.map_err(|e| format!("Failed waiting for '{}': {e}", program.display()))?;
+    Ok((status.code(), stdout, stderr))
+}
+
+fn atomic_move_into_place(tmp_src: &Path, final_dst: &Path) -> Result<(), String> {
+    if let Some(parent) = final_dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create output directory {}: {e}", parent.display()))?;
+    }
+    if fs::rename(tmp_src, final_dst).is_ok() {
+        return Ok(());
+    }
+    // Cross-filesystem fallback: stage beside destination, then atomic rename
+    let stem = final_dst
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("out");
+    let ext = final_dst
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("tex");
+    let staging = final_dst.with_file_name(format!("{stem}.~txc_{}.{ext}", unique_tag()));
+    let res = fs::copy(tmp_src, &staging)
+        .and_then(|_| fs::rename(&staging, final_dst))
+        .map_err(|e| {
+            format!(
+                "Could not move {} into {}: {e} (is it open in another app?)",
+                tmp_src.display(),
+                final_dst.display()
+            )
+        });
+    let _ = fs::remove_file(&staging);
+    res
 }
 
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
+    ItemStarted {
+        path: PathBuf,
+    },
+    ItemFinished {
+        path: PathBuf,
+        result: Result<(PathBuf, Option<String>), String>,
+    },
     Log(String),
-    Progress { done: usize, total: usize },
-    Finished { succeeded: usize, failed: usize, cancelled: bool },
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    Finished {
+        succeeded: usize,
+        failed: usize,
+        cancelled: bool,
+    },
 }
 
 pub fn execute_single_texture<F>(
     tex: &ClassifiedTexture,
     options: &ConversionOptions,
     settings: &UserSettings,
+    cancel: &CancelToken,
     mut emit_log: F,
-) -> Result<PathBuf, String>
+) -> Result<(PathBuf, Option<String>), String>
 where
     F: FnMut(String),
 {
@@ -757,47 +1266,117 @@ where
     ));
 
     let plan = build_conversion_plan(tex, options, settings)?;
+    if plan.output_file == tex.path {
+        return Err("Refusing to overwrite source image (output path equals input path).".into());
+    }
     emit_log(format!("[{}] {}", plan.backend_label, plan.format_command()));
 
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args);
-    for (k, v) in &plan.env_overrides {
-        cmd.env(k, v);
-    }
+    let scratch = scratch_work_dir()?;
+    let out_ext = plan
+        .output_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("tex");
+    let tmp_out = scratch.join(format!("out_{}.{out_ext}", unique_tag()));
 
-    let output = cmd.output().map_err(|e| {
-        format!(
-            "Failed to launch '{}' for {}: {}",
-            plan.program.display(),
+    // Stage overly long input paths into scratch (protects tools with 260-char path limits)
+    let mut staged_input: Option<PathBuf> = None;
+    let mut run_args = plan.args.clone();
+    if tex.path.to_string_lossy().len() >= 200 {
+        let short_in = scratch.join(format!("in_{}.{}", unique_tag(), tex.extension));
+        if fs::hard_link(&tex.path, &short_in)
+            .or_else(|_| fs::copy(&tex.path, &short_in).map(|_| ()))
+            .is_ok()
+        {
+            run_args[plan.input_arg_index] = short_in.to_string_lossy().to_string();
+            staged_input = Some(short_in);
+        }
+    }
+    run_args[plan.output_arg_index] = tmp_out.to_string_lossy().to_string();
+
+    let mut run_env = plan.env_overrides.clone();
+    let mut patched_ocio_dir: Option<PathBuf> = None;
+
+    let run_result = (|| -> Result<(PathBuf, Option<String>), String> {
+        let (mut code, mut stdout, mut stderr) =
+            run_process_cancellable(&plan.program, &run_args, &run_env, cancel)?;
+
+        let combined = format!("{stdout}\n{stderr}");
+        if code != Some(0)
+            && !cancel.is_cancelled()
+            && combined.contains("could not be located")
+            && combined.contains("config.ocio/")
+            && let Some(ocio_idx) = run_env.iter().position(|(k, _)| k == "OCIO")
+            && let Some(fixed_cfg) =
+                create_absolute_search_path_ocio(Path::new(&run_env[ocio_idx].1))
+        {
+            emit_log(format!(
+                "Retrying with absolute OCIO search_path ({})...",
+                fixed_cfg.display()
+            ));
+            patched_ocio_dir = fixed_cfg.parent().map(Path::to_path_buf);
+            run_env[ocio_idx].1 = fixed_cfg.to_string_lossy().to_string();
+            let (c2, o2, e2) =
+                run_process_cancellable(&plan.program, &run_args, &run_env, cancel)?;
+            code = c2;
+            stdout = o2;
+            stderr = e2;
+        }
+
+        let stdout_trimmed = stdout.trim();
+        let stderr_trimmed = stderr.trim();
+        if !stdout_trimmed.is_empty() {
+            emit_log(format!("output: {stdout_trimmed}"));
+        }
+        if !stderr_trimmed.is_empty() {
+            emit_log(format!("stderr: {stderr_trimmed}"));
+        }
+
+        if cancel.is_cancelled() {
+            return Err("Cancelled".to_string());
+        }
+        if code != Some(0) {
+            return Err(format!(
+                "Conversion failed (exit {code:?}) for {}",
+                tex.path.display()
+            ));
+        }
+        let meta = fs::metadata(&tmp_out)
+            .map_err(|_| "Converter exited 0 but wrote no output file.".to_string())?;
+        if meta.len() == 0 {
+            return Err("Converter wrote an empty 0-byte output file.".to_string());
+        }
+
+        let mut info_summary = None;
+        if settings.verify_outputs
+            && options.target != TargetFormat::HoudiniRat
+            && let Some(verify_tool) = resolve_verify_oiiotool(settings)
+        {
+            let info = inspect_texture(&verify_tool, &tmp_out, &run_env)?;
+            let summary = info.summary();
+            emit_log(format!("Verified: {summary}"));
+            info_summary = Some(summary);
+        }
+
+        atomic_move_into_place(&tmp_out, &plan.output_file)?;
+        emit_log(format!(
+            "Converted: {} -> {}",
             tex.path.display(),
-            e
-        )
-    })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if !stdout.is_empty() {
-        emit_log(format!("output: {stdout}"));
-    }
-    if !stderr.is_empty() {
-        emit_log(format!("stderr: {stderr}"));
-    }
-
-    if !output.status.success() {
-        return Err(format!(
-            "Conversion failed (exit {:?}) for {}",
-            output.status.code(),
-            tex.path.display()
+            plan.output_file.display()
         ));
+        Ok((plan.output_file.clone(), info_summary))
+    })();
+
+    // Always clean up scratch temp files
+    let _ = fs::remove_file(&tmp_out);
+    if let Some(s) = staged_input {
+        let _ = fs::remove_file(s);
+    }
+    if let Some(d) = patched_ocio_dir {
+        let _ = fs::remove_dir_all(d);
     }
 
-    emit_log(format!(
-        "Converted: {} -> {}",
-        tex.path.display(),
-        plan.output_file.display()
-    ));
-    Ok(plan.output_file)
+    run_result
 }
 
 /// Runs texture conversions in parallel across `settings.batch_size` worker threads.
@@ -805,7 +1384,7 @@ pub fn run_batch_conversion<F>(
     textures: Vec<ClassifiedTexture>,
     options: ConversionOptions,
     settings: UserSettings,
-    cancel_flag: Arc<AtomicBool>,
+    cancel: Arc<CancelToken>,
     on_event: F,
 ) where
     F: Fn(WorkerEvent) + Send + Sync + 'static,
@@ -826,14 +1405,14 @@ pub fn run_batch_conversion<F>(
             let done = Arc::clone(&done);
             let succeeded = Arc::clone(&succeeded);
             let failed = Arc::clone(&failed);
-            let cancel_flag = Arc::clone(&cancel_flag);
+            let cancel = Arc::clone(&cancel);
             let on_event = Arc::clone(&on_event);
             let options = Arc::clone(&options);
             let settings = Arc::clone(&settings);
 
             scope.spawn(move || {
                 loop {
-                    if cancel_flag.load(Ordering::Relaxed) {
+                    if cancel.is_cancelled() {
                         break;
                     }
                     let next_item = {
@@ -844,17 +1423,30 @@ pub fn run_batch_conversion<F>(
                         break;
                     };
 
-                    match execute_single_texture(&tex, &options, &settings, |msg| {
+                    on_event(WorkerEvent::ItemStarted {
+                        path: tex.path.clone(),
+                    });
+
+                    let res = execute_single_texture(&tex, &options, &settings, &cancel, |msg| {
                         on_event(WorkerEvent::Log(msg));
-                    }) {
+                    });
+
+                    match &res {
                         Ok(_) => {
                             succeeded.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(err) => {
-                            on_event(WorkerEvent::Log(format!("ERROR: {err}")));
-                            failed.fetch_add(1, Ordering::Relaxed);
+                            if !cancel.is_cancelled() {
+                                on_event(WorkerEvent::Log(format!("ERROR: {err}")));
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
+
+                    on_event(WorkerEvent::ItemFinished {
+                        path: tex.path.clone(),
+                        result: res,
+                    });
 
                     let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
                     on_event(WorkerEvent::Progress {
@@ -866,11 +1458,10 @@ pub fn run_batch_conversion<F>(
         }
     });
 
-    let was_cancelled = cancel_flag.load(Ordering::Relaxed);
     on_event(WorkerEvent::Finished {
         succeeded: succeeded.load(Ordering::Relaxed),
         failed: failed.load(Ordering::Relaxed),
-        cancelled: was_cancelled,
+        cancelled: cancel.is_cancelled(),
     });
 }
 
@@ -890,16 +1481,21 @@ mod tests {
         ClassifiedTexture {
             path: p,
             color_space: cs,
+            cs_reason: "test".to_string(),
             special_maps,
             extension: ext,
         }
     }
 
     #[test]
-    fn builds_renderman_oiiotool_standard_and_bump_plans() {
-        let mut settings = UserSettings::default();
-        settings.renderman.backend = RenderManBackend::OiioTool;
-        let tex = sample_tex("/assets/brick_albedo.png", ColorSpace::SrgbTexture, SpecialMaps::default());
+    fn builds_pixar_parity_oiiotool_standard_and_bump_plans() {
+        let settings = UserSettings::default();
+        let ocio = OcioInfo::default();
+        let tex = sample_tex(
+            "/assets/brick_albedo.png",
+            ColorSpace::SrgbTexture,
+            SpecialMaps::default(),
+        );
         let plan = build_renderman_oiiotool_plan(
             PathBuf::from("rmanoiiotool"),
             "/assets/brick_albedo.png",
@@ -908,52 +1504,62 @@ mod tests {
             &tex,
             BitDepth::Half,
             Some("zip".to_string()),
-            "periodic",
             false,
             false,
-            None,
-            crate::ocio::AcesVersion::V1_3,
+            &ocio,
             &settings,
             vec![],
-        )
-        .unwrap();
+        );
 
-        assert!(plan.args.contains(&"-otex:fileformatname=exr:prman_options=1:wrap=periodic:resize=1".to_string()));
-        assert!(plan.args.contains(&"zip".to_string()));
+        assert_eq!(plan.args[0], "-i:now=1");
+        assert!(plan.args.contains(&"--planarconfig".to_string()));
+        assert!(plan.args.contains(&"separate".to_string()));
+        let out_flag = plan.args.iter().find(|a| a.starts_with("-otex:")).unwrap();
+        assert!(out_flag.contains("prman_options=1"));
+        assert!(out_flag.contains("opaque_detect=1"));
+        assert!(out_flag.contains("constant_color_detect=1"));
+        assert!(out_flag.contains("monochrome_detect=1"));
+        assert!(out_flag.contains("filter=catmull-rom"));
+        assert!(out_flag.contains("swrap=periodic:twrap=periodic"));
 
-        let nrm = sample_tex(
-            "/assets/brick_normal.png",
+        let height = sample_tex(
+            "/assets/brick_bump.png",
             ColorSpace::Raw,
             SpecialMaps {
-                is_normal: true,
+                is_bump: true,
                 ..Default::default()
             },
         );
         let bump_plan = build_renderman_oiiotool_plan(
             PathBuf::from("rmanoiiotool"),
-            "/assets/brick_normal.png",
-            "/assets/brick_normal.b2r",
-            PathBuf::from("/assets/brick_normal.b2r"),
-            &nrm,
+            "/assets/brick_bump.png",
+            "/assets/brick_bump.b2r",
+            PathBuf::from("/assets/brick_bump.b2r"),
+            &height,
             BitDepth::Half,
             Some("zip".to_string()),
-            "periodic",
             true,
             false,
-            None,
-            crate::ocio::AcesVersion::V1_3,
+            &ocio,
             &settings,
             vec![],
-        )
-        .unwrap();
-        assert!(bump_plan
+        );
+        let bump_flag = bump_plan
             .args
-            .contains(&"-obump:fileformatname=exr:prman_options=1:wrap=periodic:resize=1:bumpformat=normal".to_string()));
+            .iter()
+            .find(|a| a.starts_with("-obump:"))
+            .unwrap();
+        assert!(bump_flag.contains("bumpformat=height"));
+        assert!(bump_flag.contains("bumpscale=4"));
+        assert!(bump_flag.contains("bumpinverts=1:bumpinvertt=1"));
+        assert!(bump_flag.contains("slopefilter=centraldiff"));
+        assert!(bump_flag.contains("filter=box"));
     }
 
     #[test]
     fn builds_renderman_maketx_plan_with_prman_and_bumpslopes() {
         let settings = UserSettings::default();
+        let ocio = OcioInfo::default();
         let tex = sample_tex(
             "/assets/stone_bump.png",
             ColorSpace::Raw,
@@ -970,17 +1576,15 @@ mod tests {
             &tex,
             BitDepth::Half,
             Some("zip".to_string()),
-            "periodic",
             true,
             false,
-            None,
-            crate::ocio::AcesVersion::V1_3,
+            &ocio,
             &settings,
             vec![],
-        )
-        .unwrap();
+        );
 
         assert!(plan.args.contains(&"--prman".to_string()));
+        assert!(plan.args.contains(&"--separate".to_string()));
         assert!(plan.args.contains(&"--bumpslopes".to_string()));
         assert!(plan.args.contains(&"--bumpformat".to_string()));
         assert!(plan.args.contains(&"height".to_string()));
@@ -988,6 +1592,8 @@ mod tests {
 
     #[test]
     fn builds_legacy_txmake_fallback_plan() {
+        let settings = UserSettings::default();
+        let ocio = OcioInfo::default();
         let tex = sample_tex(
             "/assets/stone_normal.png",
             ColorSpace::Raw,
@@ -1004,18 +1610,17 @@ mod tests {
             &tex,
             BitDepth::Half,
             Some("zip".to_string()),
-            "periodic",
             true,
             false,
-            None,
-            crate::ocio::AcesVersion::Unknown,
+            &ocio,
+            &settings,
             vec![],
-        )
-        .unwrap();
+        );
 
         assert!(plan.args.contains(&"-format".to_string()));
         assert!(plan.args.contains(&"openexr".to_string()));
         assert!(plan.args.contains(&"-bumprough".to_string()));
+        assert!(plan.args.contains(&"-mipfilter".to_string()));
     }
 
     #[test]
@@ -1033,7 +1638,24 @@ mod tests {
     }
 
     #[test]
-    fn live_oiio_conversion_if_installed() {
+    fn udim_output_path_preserves_tile_position() {
+        let settings = UserSettings::default();
+        let tex = sample_tex(
+            "/assets/skin_srgb_texture.1001.tif",
+            ColorSpace::SrgbTexture,
+            SpecialMaps::default(),
+        );
+        let opts = ConversionOptions {
+            target: TargetFormat::ArnoldTx,
+            rename_to_acescg: true,
+            ..Default::default()
+        };
+        let out = compute_output_path(&tex, &opts, &settings);
+        assert_eq!(out, PathBuf::from("/assets/skin_acescg.1001.tx"));
+    }
+
+    #[test]
+    fn live_oiio_conversion_and_verification_if_installed() {
         let Ok(oiiotool) = which::which("oiiotool") else {
             return;
         };
@@ -1045,16 +1667,17 @@ mod tests {
         let src_albedo = dir.path().join("rock_albedo.png");
         let src_normal = dir.path().join("rock_normal.png");
 
-        // Generate two small synthetic test PNGs via oiiotool
         let status = Command::new(&oiiotool)
             .args(["--pattern", "checker", "64x64", "3", "-d", "uint8", "-o"])
             .arg(&src_albedo)
             .status()
             .unwrap();
         assert!(status.success());
-        std::fs::copy(&src_albedo, &src_normal).unwrap();
+        fs::copy(&src_albedo, &src_normal).unwrap();
 
-        // 1) Test RenderMan via OIIO oiiotool
+        let cancel = CancelToken::new();
+
+        // 1) RenderMan via OIIO oiiotool + verification
         let mut settings = UserSettings::default();
         settings.renderman.backend = RenderManBackend::OiioTool;
         let opts = ConversionOptions {
@@ -1070,24 +1693,29 @@ mod tests {
             &settings,
         );
         for item in &classified {
-            let out = execute_single_texture(item, &opts, &settings, |_| {}).unwrap();
-            assert!(out.is_file(), "Expected output file to exist: {}", out.display());
+            let (out, summary) =
+                execute_single_texture(item, &opts, &settings, &cancel, |_| {}).unwrap();
+            assert!(out.is_file());
+            assert!(summary.is_some());
         }
         assert!(dir.path().join("rock_albedo.png.tex").is_file());
         assert!(dir.path().join("rock_normal.b2r").is_file());
 
-        // 2) Test RenderMan via OIIO maketx (--prman + --bumpslopes)
+        // 2) RenderMan via OIIO maketx (--prman + --bumpslopes)
         settings.renderman.backend = RenderManBackend::OiioMakeTx;
-        let out = execute_single_texture(&classified[0], &opts, &settings, |_| {}).unwrap();
+        let (out, _) =
+            execute_single_texture(&classified[0], &opts, &settings, &cancel, |_| {}).unwrap();
         assert!(out.is_file());
 
-        // 3) Test Arnold .tx via maketx
+        // 3) Arnold .tx via maketx
         let arnold_opts = ConversionOptions {
             target: TargetFormat::ArnoldTx,
             use_compression: true,
             ..Default::default()
         };
-        let tx_out = execute_single_texture(&classified[0], &arnold_opts, &settings, |_| {}).unwrap();
+        let (tx_out, _) =
+            execute_single_texture(&classified[0], &arnold_opts, &settings, &cancel, |_| {})
+                .unwrap();
         assert!(tx_out.is_file());
         assert_eq!(tx_out.extension().and_then(|e| e.to_str()), Some("tx"));
     }

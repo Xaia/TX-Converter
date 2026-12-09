@@ -3,15 +3,18 @@ use crate::classifier::{
     is_valid_texture_file,
 };
 use crate::converter::{
-    ConversionOptions, TargetFormat, WorkerEvent, build_conversion_plan, resolve_arnold_maketx,
-    resolve_houdini_imaketx, resolve_renderman_tool, run_batch_conversion,
+    CancelToken, ConversionOptions, TargetFormat, WorkerEvent, build_conversion_plan,
+    detect_renderman_for_settings, resolve_arnold_maketx, resolve_houdini_imaketx,
+    resolve_renderman_tool, run_batch_conversion,
 };
-use crate::ocio::detect_aces_version;
+use crate::ocio::resolve_ocio_info;
+use crate::queue::{ItemState, QueueItem, refresh_queue};
+use crate::scene_parser::parse_scene;
+use crate::selftest::run_selftest;
 use crate::settings::{RenderManBackend, UserSettings};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliTarget {
@@ -60,6 +63,10 @@ pub struct CliArgs {
     #[arg(short, long, num_args = 1..)]
     pub input: Vec<PathBuf>,
 
+    /// Parse texture references from scene file(s) (.ma, .usda, .rib, .mtlx, .hip, .katana).
+    #[arg(long, num_args = 1..)]
+    pub scene: Vec<PathBuf>,
+
     /// Target texture format.
     #[arg(short, long, value_enum, default_value_t = CliTarget::Arnold)]
     pub target: CliTarget,
@@ -67,6 +74,14 @@ pub struct CliArgs {
     /// RenderMan backend override (auto prefers latest OIIO, falling back to legacy txmake).
     #[arg(long, value_enum)]
     pub renderman_backend: Option<CliRenderManBackend>,
+
+    /// Optional output directory (default: next to each source texture).
+    #[arg(short, long)]
+    pub output_dir: Option<PathBuf>,
+
+    /// Only convert textures that are missing or older than their source.
+    #[arg(long)]
+    pub only_updated: bool,
 
     /// Do not recurse into subfolders when scanning directories.
     #[arg(long)]
@@ -108,45 +123,78 @@ pub struct CliArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Print resolved environment variables and tool paths, then exit.
+    /// Print resolved environment variables, OCIO config, and tool paths, then exit.
     #[arg(long)]
     pub env_status: bool,
+
+    /// Run headless end-to-end self-test using installed OIIO / RenderMan / Arnold tools.
+    #[arg(long)]
+    pub selftest: bool,
 }
 
 impl CliArgs {
     pub fn should_run_cli(&self) -> bool {
-        !self.input.is_empty() || self.env_status || self.dry_run
+        !self.input.is_empty()
+            || !self.scene.is_empty()
+            || self.env_status
+            || self.dry_run
+            || self.selftest
     }
 }
 
-pub fn print_env_status(settings: &UserSettings) {
-    println!("=== TX Converter Environment & Tool Status ===");
+pub fn format_env_status(settings: &UserSettings) -> String {
+    let mut lines = Vec::new();
+    lines.push("── Environment & Tool Status ──".to_string());
     for row in settings.env_status_rows() {
         let icon = if row.value.is_some() { "[OK]" } else { "[--]" };
         let val = row.value.as_deref().unwrap_or("<NOT SET>");
-        println!("  {icon} {:10} -> {} = {}", row.role, row.var_name, val);
+        lines.push(format!("  {icon} {:10} -> {} = {}", row.role, row.var_name, val));
     }
 
-    let ocio_cfg = settings.resolve_env(&settings.env_var_names.ocio);
-    let aces = detect_aces_version(ocio_cfg.as_deref());
-    println!("  ACES version detected: {}", aces.as_str());
-    println!(
-        "  Arnold maketx:         {}",
+    let rman = detect_renderman_for_settings(settings);
+    let ocio = resolve_ocio_info(settings, &rman);
+
+    if let Some(ref root) = rman.rmantree {
+        lines.push(format!(
+            "  RenderMan dir:  {} ({})",
+            root.display(),
+            rman.source
+        ));
+    }
+    if let Some(ref cfg) = ocio.path {
+        lines.push(format!(
+            "  OCIO active:    {} ({}, ACES {}, -> {})",
+            cfg.display(),
+            ocio.source,
+            ocio.aces_version.as_str(),
+            ocio.target_canonical_name()
+        ));
+    } else {
+        lines.push("  OCIO active:    <NONE>".to_string());
+    }
+
+    lines.push(format!(
+        "  Arnold maketx:  {}",
         resolve_arnold_maketx(settings).display()
-    );
+    ));
     match resolve_renderman_tool(settings) {
-        Some(rm) => println!(
-            "  RenderMan tool:        {} ({})",
+        Some(rm) => lines.push(format!(
+            "  RenderMan tool: {} [{}]",
             rm.binary.display(),
             rm.kind.label()
-        ),
-        None => println!("  RenderMan tool:        <NOT FOUND>"),
+        )),
+        None => lines.push("  RenderMan tool: <NOT FOUND>".to_string()),
     }
-    println!(
-        "  Houdini imaketx:       {}",
+    lines.push(format!(
+        "  Houdini tool:   {}",
         resolve_houdini_imaketx(settings).display()
-    );
-    println!("  Settings path:         {}", UserSettings::settings_path().display());
+    ));
+    lines.push(format!(
+        "  Settings file:  {}",
+        UserSettings::settings_path().display()
+    ));
+    lines.push("───────────────────────────────".to_string());
+    lines.join("\n")
 }
 
 pub fn run_cli(args: CliArgs) -> i32 {
@@ -157,16 +205,39 @@ pub fn run_cli(args: CliArgs) -> i32 {
     if let Some(jobs) = args.jobs {
         settings.batch_size = jobs.clamp(1, 64);
     }
+    if let Some(out_dir) = args.output_dir {
+        settings.output_dir = out_dir.to_string_lossy().to_string();
+    }
+    if args.no_compression {
+        settings.use_compression = false;
+    }
+    if args.tif_linear {
+        settings.tif_srgb = false;
+    }
+
+    if args.selftest {
+        let report = run_selftest(&settings);
+        for line in &report.lines {
+            println!("{line}");
+        }
+        println!(
+            "Self-test complete: {} passed, {} failed.",
+            report.passed, report.failed
+        );
+        return if report.ok() { 0 } else { 1 };
+    }
 
     if args.env_status {
-        print_env_status(&settings);
-        if args.input.is_empty() {
+        println!("{}", format_env_status(&settings));
+        if args.input.is_empty() && args.scene.is_empty() {
             return 0;
         }
     }
 
-    if args.input.is_empty() {
-        eprintln!("No input files or folders specified. Use --input <PATH> or run without flags for GUI.");
+    if args.input.is_empty() && args.scene.is_empty() {
+        eprintln!(
+            "No input files, folders, or scenes specified. Use --input / --scene or run without flags for GUI."
+        );
         return 2;
     }
 
@@ -181,15 +252,31 @@ pub fn run_cli(args: CliArgs) -> i32 {
             eprintln!("Skipping invalid or missing path: {}", path.display());
         }
     }
+    for scene in &args.scene {
+        let parsed = parse_scene(scene);
+        if let Some(err) = parsed.error {
+            eprintln!("Scene parse error ({}): {err}", scene.display());
+            continue;
+        }
+        println!(
+            "Parsed scene {}: {} found, {} missing.",
+            scene.display(),
+            parsed.found.len(),
+            parsed.missing.len()
+        );
+        gathered.extend(parsed.found);
+    }
+
+    gathered.sort();
+    gathered.dedup();
 
     if gathered.is_empty() {
         eprintln!("No valid texture files found.");
         return 1;
     }
 
-    let tif_srgb = !args.tif_linear;
     if args.add_suffix && !args.dry_run {
-        let report = add_missing_suffixes(&gathered, tif_srgb, &settings);
+        let report = add_missing_suffixes(&gathered, settings.tif_srgb, &settings);
         println!(
             "Renamed {} file(s), skipped {}.",
             report.renamed.len(),
@@ -204,15 +291,34 @@ pub fn run_cli(args: CliArgs) -> i32 {
         gathered = report.updated_paths;
     }
 
-    let classified = classify_textures(&gathered, tif_srgb, &settings);
     let options = ConversionOptions {
         target: args.target.into(),
-        use_compression: !args.no_compression,
+        use_compression: settings.use_compression,
         add_suffix_selected: args.add_suffix,
         rename_to_acescg: args.rename_acescg,
         use_renderman_bumprough: args.bumprough,
         hdri_mode: args.hdri,
         env_latlong: args.env_latlong,
+    };
+
+    let classified = if args.only_updated {
+        let mut q_items: Vec<QueueItem> = gathered
+            .iter()
+            .filter_map(|p| QueueItem::from_path(p.clone(), &settings))
+            .collect();
+        refresh_queue(&mut q_items, &options, &settings);
+        let selected: Vec<_> = q_items
+            .into_iter()
+            .filter(|i| i.state != ItemState::Collision && i.state.needs_conversion())
+            .map(|i| i.to_classified())
+            .collect();
+        if selected.is_empty() {
+            println!("All textures are already up to date.");
+            return 0;
+        }
+        selected
+    } else {
+        classify_textures(&gathered, settings.tif_srgb, &settings)
     };
 
     if args.dry_run {
@@ -240,7 +346,7 @@ pub fn run_cli(args: CliArgs) -> i32 {
         settings.batch_size
     );
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(CancelToken::new());
     let failed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let failed_clone = Arc::clone(&failed_count);
 
@@ -255,10 +361,9 @@ pub fn run_cli(args: CliArgs) -> i32 {
             cancelled,
         } => {
             failed_clone.store(failed, std::sync::atomic::Ordering::Relaxed);
-            println!(
-                "Done! Succeeded: {succeeded}, Failed: {failed}, Cancelled: {cancelled}"
-            );
+            println!("Done! Succeeded: {succeeded}, Failed: {failed}, Cancelled: {cancelled}");
         }
+        WorkerEvent::ItemStarted { .. } | WorkerEvent::ItemFinished { .. } => {}
     });
 
     if failed_count.load(std::sync::atomic::Ordering::Relaxed) > 0 {

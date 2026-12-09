@@ -1,5 +1,10 @@
 {
     "batch_size": 6,
+    "use_compression": true,
+    "tif_srgb": true,
+    "output_dir": "",
+    "verify_outputs": true,
+    "ocio_config_override": "",
     "patterns": {
         "raw": "_raw",
         "lin_srgb": "_lin_srgb",
@@ -31,8 +36,18 @@
     "renderman": {
         "backend": "auto",
         "compression": "zip",
+        "dwa_level": 45.0,
         "wrap_mode": "periodic",
+        "wrap_s": "periodic",
+        "wrap_t": "periodic",
         "resize": true,
-        "filter": ""
+        "filter": "",
+        "optimize_channels": true,
+        "keep_source_extension": true,
+        "bump_scale": 2.0,
+        "bump_invert": false,
+        "bump_invert_u": false,
+        "bump_invert_v": false,
+        "bump_refit": true
     }
 }

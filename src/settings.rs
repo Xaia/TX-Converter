@@ -134,22 +134,50 @@ fn default_hfs_var() -> String {
     "HFS".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderManOptions {
     #[serde(default)]
     pub backend: RenderManBackend,
-    /// Compression codec when "Use Compression" is enabled (default: "zip").
+    /// Compression codec when compression is enabled (default: "zip").
     #[serde(default = "default_rm_compression")]
     pub compression: String,
-    /// Wrap mode (default: "periodic").
+    /// DWA compression level when compression is `dwaa` or `dwab` (default: 45.0).
+    #[serde(default = "default_dwa_level")]
+    pub dwa_level: f32,
+    /// Legacy single wrap mode field kept for backwards compatibility.
     #[serde(default = "default_rm_wrap")]
     pub wrap_mode: String,
+    /// S-axis wrap mode (`black`, `clamp`, `periodic`, `mirror`).
+    #[serde(default = "default_rm_wrap")]
+    pub wrap_s: String,
+    /// T-axis wrap mode (`black`, `clamp`, `periodic`, `mirror`).
+    #[serde(default = "default_rm_wrap")]
+    pub wrap_t: String,
     /// Resize textures to power-of-two (default: true).
     #[serde(default = "default_true")]
     pub resize: bool,
-    /// Filter for mipmapping/resizing (optional; empty = OIIO default).
+    /// Optional filter override; empty uses RenderMan per-type defaults
+    /// (`catmull-rom` for textures, `gaussian` for env, `box` for bump-rough).
     #[serde(default)]
     pub filter: String,
+    /// Enable OIIO channel optimizations (`opaque_detect`, `constant_color_detect`, `monochrome_detect`).
+    #[serde(default = "default_true")]
+    pub optimize_channels: bool,
+    /// Keep original source extension in `.tex` output filename (e.g. `foo.png.tex` vs `foo.tex`).
+    #[serde(default = "default_true")]
+    pub keep_source_extension: bool,
+    /// Bump-roughness slope scale factor (default: 2.0, matching legacy txmake `-bumprough 2 ...`).
+    #[serde(default = "default_bump_scale")]
+    pub bump_scale: f32,
+    #[serde(default)]
+    pub bump_invert: bool,
+    #[serde(default)]
+    pub bump_invert_u: bool,
+    #[serde(default)]
+    pub bump_invert_v: bool,
+    /// Legacy txmake refit flag (default: true).
+    #[serde(default = "default_true")]
+    pub bump_refit: bool,
 }
 
 impl Default for RenderManOptions {
@@ -157,9 +185,43 @@ impl Default for RenderManOptions {
         Self {
             backend: RenderManBackend::Auto,
             compression: default_rm_compression(),
+            dwa_level: default_dwa_level(),
             wrap_mode: default_rm_wrap(),
+            wrap_s: default_rm_wrap(),
+            wrap_t: default_rm_wrap(),
             resize: true,
             filter: String::new(),
+            optimize_channels: true,
+            keep_source_extension: true,
+            bump_scale: default_bump_scale(),
+            bump_invert: false,
+            bump_invert_u: false,
+            bump_invert_v: false,
+            bump_refit: true,
+        }
+    }
+}
+
+impl RenderManOptions {
+    pub fn effective_wrap_s(&self) -> &str {
+        let s = self.wrap_s.trim();
+        if !s.is_empty() {
+            s
+        } else if !self.wrap_mode.trim().is_empty() {
+            self.wrap_mode.trim()
+        } else {
+            "periodic"
+        }
+    }
+
+    pub fn effective_wrap_t(&self) -> &str {
+        let t = self.wrap_t.trim();
+        if !t.is_empty() {
+            t
+        } else if !self.wrap_mode.trim().is_empty() {
+            self.wrap_mode.trim()
+        } else {
+            "periodic"
         }
     }
 }
@@ -170,6 +232,12 @@ fn default_rm_compression() -> String {
 fn default_rm_wrap() -> String {
     "periodic".to_string()
 }
+fn default_dwa_level() -> f32 {
+    45.0
+}
+fn default_bump_scale() -> f32 {
+    2.0
+}
 fn default_true() -> bool {
     true
 }
@@ -177,10 +245,25 @@ fn default_batch_size() -> usize {
     6
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserSettings {
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Global compression toggle (DWAA for Arnold, configured codec for RenderMan).
+    #[serde(default = "default_true")]
+    pub use_compression: bool,
+    /// Treat `.tif`/`.tiff` color maps as sRGB (uncheck for linear `lin_srgb`).
+    #[serde(default = "default_true")]
+    pub tif_srgb: bool,
+    /// Optional custom output directory; empty = write next to each source image.
+    #[serde(default)]
+    pub output_dir: String,
+    /// Verify written textures via `oiiotool --info -v` when available.
+    #[serde(default = "default_true")]
+    pub verify_outputs: bool,
+    /// Optional explicit OCIO config file; empty = Automatic (`$OCIO`, else RenderMan bundled ACES).
+    #[serde(default)]
+    pub ocio_config_override: String,
     #[serde(default)]
     pub patterns: SuffixPatterns,
     #[serde(default)]
@@ -208,6 +291,11 @@ impl Default for UserSettings {
         }
         Self {
             batch_size: default_batch_size(),
+            use_compression: true,
+            tif_srgb: true,
+            output_dir: String::new(),
+            verify_outputs: true,
+            ocio_config_override: String::new(),
             patterns: SuffixPatterns::default(),
             custom_patterns: CustomPatterns::default(),
             env_var_names: EnvVarNames::default(),
@@ -240,6 +328,12 @@ impl UserSettings {
             Ok(raw) => serde_json::from_str::<UserSettings>(&raw)
                 .map(|mut s| {
                     s.batch_size = s.batch_size.clamp(1, 64);
+                    if s.renderman.wrap_s.trim().is_empty() {
+                        s.renderman.wrap_s = s.renderman.wrap_mode.clone();
+                    }
+                    if s.renderman.wrap_t.trim().is_empty() {
+                        s.renderman.wrap_t = s.renderman.wrap_mode.clone();
+                    }
                     s
                 })
                 .unwrap_or_default(),
@@ -279,6 +373,15 @@ impl UserSettings {
             .filter(|v| !v.is_empty())
     }
 
+    pub fn custom_output_dir(&self) -> Option<PathBuf> {
+        let trimmed = self.output_dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
     pub fn env_status_rows(&self) -> Vec<EnvStatusRow> {
         let names = &self.env_var_names;
         let roles = [
@@ -301,6 +404,31 @@ impl UserSettings {
                 }
             })
             .collect()
+    }
+
+    /// Stable settings fingerprint string used by incremental "Convert Updated" tracking.
+    pub fn conversion_fingerprint(&self) -> String {
+        format!(
+            "comp={};tif={};out={};rm_b={:?};rm_c={}:{};w={},{};rsz={};flt={};opt={};keep={};br={}:{}:{}:{}:{};ocio={}",
+            self.use_compression,
+            self.tif_srgb,
+            self.output_dir.trim(),
+            self.renderman.backend,
+            self.renderman.compression.trim(),
+            self.renderman.dwa_level,
+            self.renderman.effective_wrap_s(),
+            self.renderman.effective_wrap_t(),
+            self.renderman.resize,
+            self.renderman.filter.trim(),
+            self.renderman.optimize_channels,
+            self.renderman.keep_source_extension,
+            self.renderman.bump_scale,
+            self.renderman.bump_invert,
+            self.renderman.bump_invert_u,
+            self.renderman.bump_invert_v,
+            self.renderman.bump_refit,
+            self.ocio_config_override.trim(),
+        )
     }
 }
 
@@ -343,6 +471,10 @@ mod tests {
         assert_eq!(loaded.env_var_names.renderman, "RMANTREE");
         assert_eq!(loaded.renderman.backend, RenderManBackend::Auto);
         assert_eq!(loaded.renderman.compression, "zip");
+        assert!(loaded.use_compression);
+        assert!(loaded.tif_srgb);
+        assert!(loaded.verify_outputs);
+        assert_eq!(loaded.renderman.bump_scale, 2.0);
     }
 
     #[test]
@@ -354,6 +486,7 @@ mod tests {
             ..Default::default()
         };
         settings.renderman.backend = RenderManBackend::OiioMakeTx;
+        settings.renderman.wrap_s = "clamp".to_string();
         settings.save_to(&path).unwrap();
 
         let loaded = UserSettings::load_from(&path);

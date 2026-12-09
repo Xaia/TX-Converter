@@ -4,19 +4,17 @@ Fast, multi-threaded VFX texture converter written in Rust (`egui`/`eframe` desk
 
 ## Features
 
-- **Native Rust Desktop UI + CLI Mode**: Single lightweight executable with drag-and-drop (files or folders), native folder picker, real-time progress bar, cancellation, and full CLI support for studio pipeline automation.
-- **RenderMan OpenImageIO Backend (RenderMan 27+ ready)**:
-  - `Auto` mode automatically resolves the latest OpenImageIO tools first (`$RMANTREE/bin/rmanoiiotool` -> `$RMANTREE/bin/rmanmaketx` -> `oiiotool` -> `maketx`) and seamlessly falls back to legacy `txmake` if OIIO is unavailable.
-  - Supports RenderMan OIIO presets (`prman_options=1` / `--prman`), configurable compression (`zip` default, lossless fallback on displacement maps), wrap mode (`periodic` / `clamp` / `black` / `mirror`), power-of-2 resizing, custom mip filters, and lat-long environment maps (`-oenv` / `--envlatl`).
-  - **RenderMan Bump Roughness (`.b2r`)**: Generates 6-channel bump-slope maps via OIIO `-obump` / `--bumpslopes` with automatic `normal` vs `height` detection (or `-bumprough` when using legacy `txmake`).
-- **Arnold `.tx`**: Uses `maketx --oiio` with DWAA compression (automatically skipped on displacement maps) and OCIO color conversion.
-- **Houdini Karma `.rat`**: Uses `imaketx --format RAT` with OCIO or builtin color management.
-- **Smart Color Space & Map Detection**:
-  - Automatic detection of `raw`, `lin_srgb`, `srgb_texture`, and `acescg` using built-in VFX naming rules plus user-configurable suffixes and custom substrings.
-  - Automatic **ACES 1.3+ / 2.0** vs **ACES 1.0.3** detection from your `.ocio` config.
-  - Optional source file suffix renaming (`Add missing color space suffix`) and output `_acescg` renaming.
-  - HDRI 32-bit float mode for color textures and configurable TIF/TIFF sRGB vs linear handling.
-  - Persistent settings compatible with existing `txconverter_settings.json` files.
+- **Clean Desktop UI + Headless CLI**: Minimal single-window queue UI with drag-and-drop (images, folders, or scene files), per-row color space overrides, incremental **Convert Updated** vs **Convert All**, real-time progress with immediate **Cancel** (kills active worker processes), and a collapsible Log drawer. All advanced options live cleanly inside **Settings** (`txconverter_settings.json`).
+- **RenderMan 27/28 OpenImageIO Parity (+ `txmake` Fallback)**:
+  - **Zero-config RenderMan discovery**: Automatically scans `/opt/pixar/RenderManProServer-*` (Linux), `C:\Program Files\Pixar\...` (Windows), and `/Applications/Pixar/...` (macOS) when `$RMANTREE` is unset, preferring newest 27+/28+ installs and bundled ACES OCIO configs.
+  - **Latest OIIO flags**: `--planarconfig separate`, `:prman_options=1`, `:opaque_detect=1:constant_color_detect=1:monochrome_detect=1`, independent `swrap`/`twrap`, RenderMan per-type mip filters (`catmull-rom` / `gaussian` / `box`), DWA compression level, and lossless `zip` protection for displacement maps.
+  - **Accurate OIIO Bump Roughness (`.b2r`)**: Uses `-obump` with `:slopefilter=centraldiff`, 2× height slope scaling, and RenderMan-matched polarity (`bumpinverts`/`bumpinvertt`) — plus `--bumpslopes` for `maketx` and `-bumprough` for legacy `txmake`.
+  - **Battle-tested workarounds**: `-i:now=1` when skipping `--colorconvert` (prevents OIIO 2.4.12 / R27.3 divide-by-zero crash on large HDR env maps) and automatic retry with absolute OCIO `search_path` for RenderMan 28 beta Linux LUT resolution.
+  - **Atomic scratch-dir writes & verification**: Converts into a short per-user scratch folder (avoiding partial/corrupt textures and Windows 260-char path limits), verifies output readability/mipmaps via `oiiotool --info -v`, and atomically moves into place.
+- **Real `config.ocio` Parser**: Reads `roles:`, `ColorSpace` names, `aliases`, `isdata: true`, and optional `rman_color_config_<NAME>.json` files — works across ACES 1.2, 1.3, 2.0, and custom studio OCIO configs.
+- **Smart Classification & UDIM-Aware Naming**: Splits `camelCase`, ignores 4-digit UDIM tiles during classification, classifies by the final map-type token (`MetalDoor_BaseColor.1001.png` -> sRGB color), supports `.exr`, `.hdr`, `.png`, `.tif`, `.tga`, `.psd`, `.webp`, `.dpx`, etc., and inserts suffixes before UDIM tiles (`skin_acescg.1001.tex`).
+- **Parse Scene (No DCC Needed)**: Scans `.ma`, `.usda`/text `.usd`, `.rib`, `.mtlx`, `.hip`/`.hipnc`/`.hiplc`, and `.katana` for texture paths, resolving `$HIP`/`$JOB`/`sourceimages` and expanding `<UDIM>` / `_MAPID_` / `<UVTILE>` tiles.
+- **Built-in Self-Test (`--selftest`)**: End-to-end verification against your installed OIIO / RenderMan / Arnold tools.
 
 ## Building
 
@@ -26,9 +24,7 @@ Requires the [Rust toolchain](https://rustup.rs/).
 cargo build --release
 ```
 
-The compiled binary will be at `target/release/tx-converter` (or `target\release\tx-converter.exe` on Windows).
-
-Run tests (includes live OpenImageIO conversion tests when `oiiotool`/`maketx` are on `PATH`):
+Run tests:
 
 ```bash
 cargo test
@@ -38,8 +34,6 @@ cargo test
 
 ### Desktop GUI
 
-Launch with no arguments:
-
 ```bash
 tx-converter
 ```
@@ -47,34 +41,22 @@ tx-converter
 ### CLI Mode
 
 ```bash
-# Check detected environment variables, ACES version, and resolved tools
+# Check environment, detected RenderMan install, OCIO config, and tools
 tx-converter --env-status
 
-# Dry-run preview for a texture folder targeting RenderMan (OIIO)
+# Run workstation end-to-end self-test
+tx-converter --selftest
+
+# Dry-run preview for a folder or scene file
 tx-converter -i /path/to/textures -t renderman --bumprough --dry-run
+tx-converter --scene /path/to/lookdev.usda -t renderman --dry-run
 
-# Convert to RenderMan .tex/.b2r using latest OIIO (with txmake fallback)
-tx-converter -i /path/to/textures -t renderman --bumprough -j 8
+# Incremental convert (skip already up-to-date outputs)
+tx-converter -i /path/to/textures -t renderman --only-updated --bumprough -j 8
 
-# Explicitly choose RenderMan backend: auto | oiiotool | maketx | txmake
+# Explicit RenderMan backend: auto | oiiotool | maketx | txmake
 tx-converter -i /path/to/textures -t renderman --renderman-backend oiiotool
 
-# Convert to Arnold .tx
-tx-converter -i /path/to/textures -t arnold
-
-# Convert to Houdini .rat
-tx-converter -i /path/to/textures -t rat
+# Custom output directory
+tx-converter -i /path/to/textures -t arnold -o /path/to/tx_cache
 ```
-
-## Environment Variables
-
-All variable names and optional override paths can be customized in the **Settings** dialog:
-
-| Role | Default Env Var | Description |
-| :--- | :--- | :--- |
-| RenderMan | `RMANTREE` | RenderMan installation root (looks in `bin/rmanoiiotool`, `bin/rmanmaketx`, `bin/txmake`) |
-| OIIO Tool | `OIIOTOOL_PATH` | Optional explicit path to `oiiotool` / `rmanoiiotool` |
-| Arnold / OIIO | `MAKETX_PATH` | Path to Arnold or OpenImageIO `maketx` |
-| OCIO | `OCIO` | Path to `config.ocio` |
-| Houdini `imaketx` | `IMAKETX_PATH` | Explicit path to Houdini `imaketx` |
-| Houdini Root | `HFS` | Houdini installation root (looks in `bin/imaketx`) |
