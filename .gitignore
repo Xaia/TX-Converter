@@ -1,8 +1,9 @@
-.qodo
-main_v02.py
+# Rust / Cargo
+/target/
 
-# PyInstaller
-build/
-dist/
-*.spec
-.gitignore
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+.qodo/
+*.swp

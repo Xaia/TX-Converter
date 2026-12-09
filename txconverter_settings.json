@@ -8,8 +8,31 @@
     },
     "custom_patterns": {
         "raw": [],
-        "acescg": [],
         "lin_srgb": [],
+        "acescg": [],
         "srgb_texture": []
+    },
+    "env_var_names": {
+        "imaketx": "IMAKETX_PATH",
+        "arnold": "MAKETX_PATH",
+        "renderman": "RMANTREE",
+        "oiiotool": "OIIOTOOL_PATH",
+        "ocio": "OCIO",
+        "hfs": "HFS"
+    },
+    "env_var_overrides": {
+        "HFS": "",
+        "IMAKETX_PATH": "",
+        "MAKETX_PATH": "",
+        "OCIO": "",
+        "OIIOTOOL_PATH": "",
+        "RMANTREE": ""
+    },
+    "renderman": {
+        "backend": "auto",
+        "compression": "zip",
+        "wrap_mode": "periodic",
+        "resize": true,
+        "filter": ""
     }
 }
