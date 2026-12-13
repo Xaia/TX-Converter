@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="128" height="128" alt="TX Converter Logo" />
 </p>
 
-# TX Converter (v2.0.0 — Rust + OpenImageIO)
+# TX Converter (v2.0.1 — Rust + OpenImageIO)
 
 Fast, multi-threaded VFX texture converter written in Rust (`egui`/`eframe` desktop GUI + headless CLI) for **Arnold (`.tx`)**, **RenderMan (`.tex` / `.b2r` via OpenImageIO with legacy `txmake` fallback)**, and **Houdini Karma (`.rat`)**.
 

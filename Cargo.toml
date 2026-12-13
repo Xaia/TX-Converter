@@ -1,6 +1,6 @@
 [package]
 name = "tx-converter"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 description = "Fast multi-threaded VFX texture converter for Arnold (.tx), RenderMan (.tex/.b2r via OpenImageIO + txmake fallback), and Houdini Karma (.rat)"
 license = "MIT"
